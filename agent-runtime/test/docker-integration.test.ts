@@ -116,7 +116,7 @@ test("real Pi preserves its session while switching from Luna max to Sol high", 
   }
 });
 
-test("Pi 1.0.1 resumes a session persisted by Pi 0.83", { skip: !enabled, timeout: 60_000 }, async () => {
+test("Pi 1.8.0 resumes a session persisted by Pi 0.83", { skip: !enabled, timeout: 60_000 }, async () => {
   const suffix = Math.random().toString(16).slice(2, 10);
   const network = `pi-legacy-${suffix}`;
   const gateway = `model-gateway-legacy-${suffix}`;
@@ -465,9 +465,19 @@ test("real Pi requests pass the gateway allowlist and bash children cannot read 
     const claude = requests.filter((request) => new URL(request.url, "http://x").pathname === "/anthropic/v1/messages");
     assert.ok(openai.length >= 2, JSON.stringify(requests.map((request) => request.url)));
     assert.ok(claude.length >= 1, JSON.stringify(requests.map((request) => request.url)));
-    for (const request of openai) assert.deepEqual(sanitizeAgentRequest("openai-responses", request.body).ok, true, JSON.stringify(sanitizeAgentRequest("openai-responses", request.body)));
+    // The gateway also checks the model and effort Pi put in each request; a Pi upgrade that moves either is refused.
+    const { validateAgentModelRequest } = await import("../src/model-gateway.js");
+    const { listAgentModels, resolveAgentModel } = await import("../src/agent-model.js");
+    const luna = resolveAgentModel("openai/gpt-5.6-luna");
+    for (const request of openai) {
+      assert.deepEqual(sanitizeAgentRequest("openai-responses", request.body).ok, true, JSON.stringify(sanitizeAgentRequest("openai-responses", request.body)));
+      assert.equal(validateAgentModelRequest(request.body, luna), true, JSON.stringify({ model: request.body.model, reasoning: request.body.reasoning }));
+    }
     for (const request of claude) {
       assert.deepEqual(sanitizeAgentRequest("anthropic-messages", request.body).ok, true, JSON.stringify(sanitizeAgentRequest("anthropic-messages", request.body)));
+      const claudeModel = listAgentModels().find((model) => model.api === "anthropic-messages" && model.id === request.body.model);
+      assert.ok(claudeModel, `unexpected Claude model ${request.body.model}`);
+      assert.equal(validateAgentModelRequest(request.body, claudeModel, "max"), true, JSON.stringify({ model: request.body.model, output_config: request.body.output_config, last: request.body.messages?.at?.(-1) }));
       const beta = request.headers["anthropic-beta"];
       if (beta) assert.equal(allowedAnthropicBeta(beta), beta.split(",").map((item: string) => item.trim()).join(","));
     }

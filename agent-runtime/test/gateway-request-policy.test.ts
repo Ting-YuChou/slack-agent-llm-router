@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { allowedAnthropicBeta, sanitizeAgentRequest } from "../src/gateway-request-policy.js";
 
-/** Shapes Pi 1.0.1 actually sends (pi-ai buildParams for each API). */
+/** Shapes Pi 1.8.0 actually sends (pi-ai buildParams for each API). */
 const piResponses = () => ({
   model: "gpt-5.6-luna", input: [{ role: "developer", content: [{ type: "input_text", text: "sys" }] }], stream: true, store: false,
   prompt_cache_key: "session-1", max_output_tokens: 128000, reasoning: { effort: "max", summary: "auto" }, include: ["reasoning.encrypted_content"],

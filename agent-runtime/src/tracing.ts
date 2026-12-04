@@ -46,7 +46,7 @@ export class AgentTracing {
   constructor(processors?: SpanProcessor[], serviceName = "pi-agent-runtime") {
     this.provider = new BasicTracerProvider({
       sampler: new AlwaysOnSampler(), spanProcessors: processors ?? [new BatchSpanProcessor(new OTLPTraceExporter())],
-      resource: resourceFromAttributes({ "service.name": serviceName, "pi.version": "1.0.1" })
+      resource: resourceFromAttributes({ "service.name": serviceName, "pi.version": "1.8.0" })
     });
     if (!processors)
       this.logs = new LoggerProvider({ resource: resourceFromAttributes({ "service.name": serviceName }), processors: [new BatchLogRecordProcessor({ exporter: new OTLPLogExporter() })] });

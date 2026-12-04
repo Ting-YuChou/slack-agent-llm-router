@@ -8,7 +8,7 @@ const runtimeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 // The runtime reads the same variable, so a copied lock (the eval's) can be locked in place.
 const lockPath = path.resolve(process.env.PI_AGENT_PLUGIN_LOCK ?? path.join(runtimeRoot, "plugins.lock.json"));
 const skillLockPath = path.join(runtimeRoot, "skills.lock.json");
-const image = process.argv[2] ?? "slack-pi-agent:1.0.1";
+const image = process.argv[2] ?? "slack-pi-agent:1.8.0";
 const lock = JSON.parse(readFileSync(lockPath, "utf8"));
 const skillLock = JSON.parse(readFileSync(skillLockPath, "utf8"));
 
