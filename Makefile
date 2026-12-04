@@ -25,11 +25,11 @@ demo-agent-install:
 # Locks the local Agent image in gitignored copies, which run_slack_demo.sh reads; the tracked locks stay as committed.
 demo-agent-images:
 	npm --prefix agent-runtime run build
-	docker build -f agent-runtime/Dockerfile.agent -t slack-pi-agent:1.0.1 agent-runtime
+	docker build -f agent-runtime/Dockerfile.agent -t slack-pi-agent:1.8.0 agent-runtime
 	rm -rf "$(DEMO_LOCK_DIR)"
 	mkdir -p "$(DEMO_LOCK_DIR)"
 	cp -R agent-runtime/plugins.lock.json agent-runtime/skills.lock.json agent-runtime/plugins agent-runtime/skills "$(DEMO_LOCK_DIR)/"
-	PI_AGENT_PLUGIN_LOCK="$(DEMO_LOCK_DIR)/plugins.lock.json" npm --prefix agent-runtime run lock-image -- slack-pi-agent:1.0.1
+	PI_AGENT_PLUGIN_LOCK="$(DEMO_LOCK_DIR)/plugins.lock.json" npm --prefix agent-runtime run lock-image -- slack-pi-agent:1.8.0
 	docker build -f agent-runtime/Dockerfile.gateway -t slack-pi-model-gateway:0.1.0 agent-runtime
 	docker build -f agent-runtime/Dockerfile.mcp-gateway -t slack-pi-mcp-gateway:0.1.0 agent-runtime
 	docker build -f agent-runtime/Dockerfile.clickhouse-mcp -t slack-pi-clickhouse-mcp:0.7.0 agent-runtime

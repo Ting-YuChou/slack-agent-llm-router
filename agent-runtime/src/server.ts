@@ -332,7 +332,7 @@ export async function createProductionServer() {
   const repoPath = path.resolve(process.env.PI_AGENT_REPO_PATH ?? process.cwd());
   const runtimeRoot = path.resolve(process.env.PI_AGENT_STATE_ROOT ?? path.join(repoPath, ".pi-agent-runtime"));
   const worktreeRoot = path.resolve(process.env.PI_AGENT_WORKTREE_ROOT ?? path.join(repoPath, ".pi-agent-worktrees"));
-  const image = process.env.PI_AGENT_IMAGE ?? "slack-pi-agent:1.0.1";
+  const image = process.env.PI_AGENT_IMAGE ?? "slack-pi-agent:1.8.0";
   const network = process.env.PI_AGENT_NETWORK ?? "pi-model-only";
   const gatewayUrl = process.env.PI_MODEL_GATEWAY_URL ?? "http://model-gateway:8080";
   const mcpMode = parseMcpMode(process.env.PI_AGENT_MCP_MODE);
@@ -670,8 +670,8 @@ export async function createProductionServer() {
       status: runtimeHealthy() ? "healthy" : "unhealthy",
       runtime: "pi-coding-agent",
       control_store: stateStore.healthy ? "healthy" : "failed",
-      version: "1.0.1",
-      pi_version: "1.0.1",
+      version: "1.8.0",
+      pi_version: "1.8.0",
       structured_workflow: trustedProfile?.profile.structuredWorkflow ?? { enabled: false },
       agent_container_limit: agentScheduler.limit,
       verification_profile: trustedProfile ? { id: trustedProfile.profile.id, checksum: trustedProfile.checksum } : null,

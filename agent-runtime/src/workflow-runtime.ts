@@ -54,7 +54,7 @@ export function createQualityServices(options: {
   const verifiers = new Map<string, QualityVerifier>();
   const artifacts = new Map<string, string>();
   const executions = new Map<string, { parent: string; role: string; attempt: number; started_at: string }>();
-  const fingerprint = `${options.checksum}:${options.image}:pi-1.0.1:readonly-v1:${graderTag}:luna-max:github-direct4:${options.githubMcp?.gatewayUrl ?? "off"}`;
+  const fingerprint = `${options.checksum}:${options.image}:pi-1.8.0:readonly-v1:${graderTag}:luna-max:github-direct4:${options.githubMcp?.gatewayUrl ?? "off"}`;
   async function execution(id: string, parent: string, role: string, attempt: number, phase: "start" | "end", cost?: number, queueMs = 0) {
     const session = !['implementation','discussion'].includes(role) ? id : options.session(parent);
     const statePath = path.join(options.root, ['implementation','discussion'].includes(role) ? 'sessions' : role === 'grader' ? 'graders' : 'investigations', session);

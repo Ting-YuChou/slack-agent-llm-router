@@ -151,7 +151,7 @@ export function contentRecords(base: Partial<AgentEnvelope>, name: string, conte
   const checksum = createHash("sha256").update(bytes).digest("hex");
   const count = Math.max(1, Math.ceil(bytes.length / CHUNK_BYTES));
   return Array.from({ length: count }, (_, i) => ({
-    schema_version: 1, pi_version: "1.0.1", sequence: 0, version: (BigInt(Date.now()) * 1000n).toString(), collected_at: new Date().toISOString(), source_time: null,
+    schema_version: 1, pi_version: "1.8.0", sequence: 0, version: (BigInt(Date.now()) * 1000n).toString(), collected_at: new Date().toISOString(), source_time: null,
     run_id: "", session_id: "", ...base, event_id: `${contentId}:${i}`, kind: "content", topic: "agent.content.v1",
     payload: {
       content_id: contentId, name, chunk_index: i, chunk_count: count, bytes: bytes.length, sha256: checksum,
@@ -395,7 +395,7 @@ export class AgentTelemetry {
       if (feedback) this.feedbackVersion = version;
       else { this.sequences.set(runId, sequence); this.versions.set(runId, version); }
       const envelope: AgentEnvelope = {
-        schema_version: 1, pi_version: "1.0.1", event_id: stableId ?? randomUUID(), run_id: runId, session_id: sessionId,
+        schema_version: 1, pi_version: "1.8.0", event_id: stableId ?? randomUUID(), run_id: runId, session_id: sessionId,
         sequence, version: version.toString(), collected_at: new Date().toISOString(), source_time: sourceTime(payload), ...this.runContext.get(runId), kind, payload: redact(payload, this.secretsFor(runId)), topic: "agent.events.v1"
       };
       const records = [envelope];
