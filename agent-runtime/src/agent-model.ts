@@ -27,7 +27,7 @@ const CLAUDE_5_5_THINKING: Record<string, string | null> = {
   high: "high", xhigh: "xhigh", max: "max",
 };
 /**
- * A subset of Pi 1.0.1's own entries. With supportsMidConvoEffort Pi sends effort as a trailing system
+ * A subset of Pi 1.8.0's own entries. With supportsMidConvoEffort Pi sends effort as a trailing system
  * message, which validateAgentModelRequest checks, and drops thinking blocks whose history changed. The
  * mid-conversation tool and system-message features stay off: a session's tools never change here.
  */

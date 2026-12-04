@@ -16,7 +16,7 @@ import { AgentTracing } from "../src/tracing.js";
 test("gateway validates each request against the token-bound model and reasoning effort", () => {
   const openai = resolveAgentModel("openai/gpt-5.6-luna");
   const anthropic = resolveAgentModel("anthropic/claude-sonnet-5-5");
-  const claudeTurn = (effort: string) => ({ output_config: { effort: "high" }, messages: [{ role: "system", content: [], output_config: { effort } }] });
+  const claudeTurn = (effort: string) => ({ output_config: { effort: "low" }, messages: [{ role: "system", content: [], output_config: { effort } }] });
   const opencode = resolveAgentModel("opencode-go/deepseek-v4-pro");
 
   assert.equal(validateAgentModelRequest({ model: openai.id, reasoning: { effort: "max" } }, openai), true);
@@ -42,11 +42,11 @@ test("gateway validates each request against the token-bound model and reasoning
   assert.equal(validateAgentModelRequest({ model: "other" }, anthropic), false);
 });
 
-test("gateway checks the per-message effort Claude 5.5 requests carry, not their fixed top-level effort", () => {
+test("gateway checks the per-message effort Claude 5.5 requests carry, and Pi's fixed top-level low", () => {
   for (const ref of ["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5"]) {
     const model = resolveAgentModel(ref);
     const effort = (value: unknown) => ({ role: "system", content: [], output_config: { effort: value } });
-    const request = (messages: unknown, top = "high") => ({ model: model.id, output_config: { effort: top }, messages });
+    const request = (messages: unknown, top = "low") => ({ model: model.id, output_config: { effort: top }, messages });
     const user = { role: "user", content: "fix" };
     assert.equal(validateAgentModelRequest(request([user, effort("medium")]), model, "medium"), true, ref);
     // Earlier turns keep the effort they ran at; only the last message sets this turn's.
@@ -57,8 +57,10 @@ test("gateway checks the per-message effort Claude 5.5 requests carry, not their
     assert.equal(validateAgentModelRequest(request([user, { ...effort("medium"), role: "user" }]), model, "medium"), false);
     assert.equal(validateAgentModelRequest(request([user, { ...effort("medium"), content: "more" }]), model, "medium"), false);
     assert.equal(validateAgentModelRequest(request([user, effort("medium")], "max"), model, "medium"), false);
-    assert.equal(validateAgentModelRequest(request(undefined), model, "high"), false);
-    assert.equal(validateAgentModelRequest({ model: "claude-haiku-5-5", output_config: { effort: "high" }, messages: [effort("medium")] }, model, "medium"), false);
+    // Pi 1.0.1 fixed the top-level effort at "high"; Pi 1.8.0 sends "low", which an org-level effort cap never rejects.
+    assert.equal(validateAgentModelRequest(request([user, effort("medium")], "high"), model, "medium"), false);
+    assert.equal(validateAgentModelRequest(request(undefined), model, "low"), false);
+    assert.equal(validateAgentModelRequest({ model: "claude-haiku-5-5", output_config: { effort: "low" }, messages: [effort("medium")] }, model, "medium"), false);
   }
 });
 
@@ -97,7 +99,7 @@ test("gateway routes only the token-bound provider path and injects that provide
     const response = await fetch(`http://127.0.0.1:${port}${model.gatewayPath}`, {
       method: "POST",
       headers: { "x-api-key": token, "content-type": "application/json", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: model.id, output_config: { effort: "high" }, messages: [{ role: "system", content: [], output_config: { effort: "max" } }] }),
+      body: JSON.stringify({ model: model.id, output_config: { effort: "low" }, messages: [{ role: "system", content: [], output_config: { effort: "max" } }] }),
     });
     assert.equal(response.status, 200);
     assert.equal(calls.length, 1);
@@ -345,7 +347,7 @@ test("gateway rejects hosted tools, strips unknown betas and accepts Anthropic S
     const sonnet = resolveAgentModel("anthropic/claude-sonnet-5-5");
     const ok = await fetch(`http://127.0.0.1:${port}${sonnet.gatewayPath}?beta=true`, {
       method: "POST", headers: { "x-api-key": tokenFor(sonnet.ref), "content-type": "application/json", "anthropic-beta": "mcp-client-2025-04-04,interleaved-thinking-2025-05-14" },
-      body: JSON.stringify({ model: sonnet.id, output_config: { effort: "high" }, messages: [{ role: "system", content: [], output_config: { effort: "max" } }] }),
+      body: JSON.stringify({ model: sonnet.id, output_config: { effort: "low" }, messages: [{ role: "system", content: [], output_config: { effort: "max" } }] }),
     });
     assert.equal(ok.status, 200);
     assert.equal(calls[0]?.url, sonnet.upstreamUrl);
