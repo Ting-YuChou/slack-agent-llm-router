@@ -15,7 +15,8 @@ import { AgentTracing } from "../src/tracing.js";
 
 test("gateway validates each request against the token-bound model and reasoning effort", () => {
   const openai = resolveAgentModel("openai/gpt-5.6-luna");
-  const anthropic = resolveAgentModel("anthropic/claude-sonnet-4-6");
+  const anthropic = resolveAgentModel("anthropic/claude-sonnet-5-5");
+  const claudeTurn = (effort: string) => ({ output_config: { effort: "high" }, messages: [{ role: "system", content: [], output_config: { effort } }] });
   const opencode = resolveAgentModel("opencode-go/deepseek-v4-pro");
 
   assert.equal(validateAgentModelRequest({ model: openai.id, reasoning: { effort: "max" } }, openai), true);
@@ -24,8 +25,8 @@ test("gateway validates each request against the token-bound model and reasoning
   assert.equal(validateAgentModelRequest({ model: sol.id, reasoning: { effort: "high" } }, sol, "high"), true);
   assert.equal(validateAgentModelRequest({ model: openai.id, reasoning: { effort: "high" } }, sol, "high"), false);
   assert.equal(validateAgentModelRequest({ model: sol.id, reasoning: { effort: "max" } }, sol, "high"), false);
-  assert.equal(validateAgentModelRequest({ model: anthropic.id, output_config: { effort: "max" } }, anthropic), true);
-  assert.equal(validateAgentModelRequest({ model: anthropic.id, output_config: { effort: "high" } }, anthropic), false);
+  assert.equal(validateAgentModelRequest({ model: anthropic.id, ...claudeTurn("max") }, anthropic), true);
+  assert.equal(validateAgentModelRequest({ model: anthropic.id, ...claudeTurn("high") }, anthropic), false);
   assert.equal(validateAgentModelRequest({
     model: opencode.id,
     thinking: { type: "enabled" },
@@ -39,6 +40,26 @@ test("gateway validates each request against the token-bound model and reasoning
   }, opencode), false);
   assert.equal(validateAgentModelRequest({ model: opencode.id, thinking: { type: "disabled" } }, opencode), false);
   assert.equal(validateAgentModelRequest({ model: "other" }, anthropic), false);
+});
+
+test("gateway checks the per-message effort Claude 5.5 requests carry, not their fixed top-level effort", () => {
+  for (const ref of ["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5"]) {
+    const model = resolveAgentModel(ref);
+    const effort = (value: unknown) => ({ role: "system", content: [], output_config: { effort: value } });
+    const request = (messages: unknown, top = "high") => ({ model: model.id, output_config: { effort: top }, messages });
+    const user = { role: "user", content: "fix" };
+    assert.equal(validateAgentModelRequest(request([user, effort("medium")]), model, "medium"), true, ref);
+    // Earlier turns keep the effort they ran at; only the last message sets this turn's.
+    assert.equal(validateAgentModelRequest(request([user, effort("high"), { role: "assistant", content: "ok" }, user, effort("low")]), model, "low"), true);
+    assert.equal(validateAgentModelRequest(request([user, effort("max")]), model, "medium"), false);
+    assert.equal(validateAgentModelRequest(request([user, effort("medium"), user]), model, "medium"), false);
+    assert.equal(validateAgentModelRequest(request([user]), model, "high"), false);
+    assert.equal(validateAgentModelRequest(request([user, { ...effort("medium"), role: "user" }]), model, "medium"), false);
+    assert.equal(validateAgentModelRequest(request([user, { ...effort("medium"), content: "more" }]), model, "medium"), false);
+    assert.equal(validateAgentModelRequest(request([user, effort("medium")], "max"), model, "medium"), false);
+    assert.equal(validateAgentModelRequest(request(undefined), model, "high"), false);
+    assert.equal(validateAgentModelRequest({ model: "claude-haiku-5-5", output_config: { effort: "high" }, messages: [effort("medium")] }, model, "medium"), false);
+  }
 });
 
 test("gateway routes only the token-bound provider path and injects that provider's real key", async () => {
@@ -62,7 +83,7 @@ test("gateway routes only the token-bound provider path and injects that provide
   gateway.listen(0, "127.0.0.1");
   await once(gateway, "listening");
   const port = (gateway.address() as AddressInfo).port;
-  const model = resolveAgentModel("anthropic/claude-sonnet-4-6");
+  const model = resolveAgentModel("anthropic/claude-sonnet-5-5");
   const token = issueGatewayToken({
     runId: "run-anthropic",
     provider: model.provider,
@@ -76,7 +97,7 @@ test("gateway routes only the token-bound provider path and injects that provide
     const response = await fetch(`http://127.0.0.1:${port}${model.gatewayPath}`, {
       method: "POST",
       headers: { "x-api-key": token, "content-type": "application/json", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: model.id, messages: [], output_config: { effort: "max" } }),
+      body: JSON.stringify({ model: model.id, output_config: { effort: "high" }, messages: [{ role: "system", content: [], output_config: { effort: "max" } }] }),
     });
     assert.equal(response.status, 200);
     assert.equal(calls.length, 1);
@@ -321,10 +342,10 @@ test("gateway rejects hosted tools, strips unknown betas and accepts Anthropic S
     assert.deepEqual(await hosted.json(), { error: { code: "request_field_not_allowed", message: "Request field is not allowed through the gateway: tools[0].type" } });
     assert.equal(calls.length, 0);
 
-    const sonnet = resolveAgentModel("anthropic/claude-sonnet-4-6");
+    const sonnet = resolveAgentModel("anthropic/claude-sonnet-5-5");
     const ok = await fetch(`http://127.0.0.1:${port}${sonnet.gatewayPath}?beta=true`, {
       method: "POST", headers: { "x-api-key": tokenFor(sonnet.ref), "content-type": "application/json", "anthropic-beta": "mcp-client-2025-04-04,interleaved-thinking-2025-05-14" },
-      body: JSON.stringify({ model: sonnet.id, messages: [], output_config: { effort: "max" } }),
+      body: JSON.stringify({ model: sonnet.id, output_config: { effort: "high" }, messages: [{ role: "system", content: [], output_config: { effort: "max" } }] }),
     });
     assert.equal(ok.status, 200);
     assert.equal(calls[0]?.url, sonnet.upstreamUrl);

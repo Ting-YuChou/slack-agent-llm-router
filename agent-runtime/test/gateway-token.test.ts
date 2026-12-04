@@ -12,7 +12,7 @@ test("gateway token is short-lived and bound to run, provider, model, API, and e
   const token = issueGatewayToken({
     runId: "run-1",
     provider: "anthropic",
-    model: "claude-sonnet-4-6",
+    model: "claude-sonnet-5-5",
     api: "anthropic-messages",
     reasoningEffort: "max",
     expiresAt: 2_000,
@@ -20,7 +20,7 @@ test("gateway token is short-lived and bound to run, provider, model, API, and e
   assert.deepEqual(verifyGatewayToken(token, "secret", 1_000), {
     runId: "run-1",
     provider: "anthropic",
-    model: "claude-sonnet-4-6",
+    model: "claude-sonnet-5-5",
     api: "anthropic-messages",
     reasoningEffort: "max",
     expiresAt: 2_000,
@@ -41,9 +41,9 @@ test("gateway refuses token claims outside the allowlisted model registry", () =
   assert.equal(verifyGatewayToken(token, "secret", 1_000), null);
 });
 
-test("gateway accepts Sol high and rejects low effort for an unsupported provider", () => {
+test("gateway accepts Sol high and rejects an effort the model does not offer", () => {
   const sol = issueGatewayToken({ runId: "r", provider: "openai", model: "gpt-5.6-sol", api: "openai-responses", reasoningEffort: "high", expiresAt: 2000 } as any, "secret");
-  const anthropic = issueGatewayToken({ runId: "r", provider: "anthropic", model: "claude-sonnet-4-6", api: "anthropic-messages", reasoningEffort: "low", expiresAt: 2000 } as any, "secret");
+  const anthropic = issueGatewayToken({ runId: "r", provider: "opencode-go", model: "deepseek-v4-pro", api: "openai-completions", reasoningEffort: "low", expiresAt: 2000 } as any, "secret");
   assert.equal(verifyGatewayToken(sol, "secret", 1000)?.reasoningEffort, "high");
   assert.equal(verifyGatewayToken(anthropic, "secret", 1000), null);
 });

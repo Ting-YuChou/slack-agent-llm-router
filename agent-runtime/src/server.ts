@@ -21,7 +21,7 @@ import { budgetIdFor, executionActive, isGatewayRole, outputTokenLimitFor, parse
 import { deriveMcpRevocationSecret } from "./execution-status.js";
 import { deriveSessionSealKey, SessionSeal } from "./session-seal.js";
 import { AGENT_MODEL_ID, AGENT_REASONING_EFFORT, listAgentModels, resolveAgentModel } from "./agent-model.js";
-import { JevRouter, type JevMode } from "./jev-router.js";
+import { JevRouter, parseRouteProvider, type JevMode } from "./jev-router.js";
 import { repositoryFromRemote, parseGitHubRepositories } from "./github-repository.js";
 import { issueClassifierGatewayToken, issueGatewayToken, type GatewayRole } from "./gateway-token.js";
 import { allServerTools, enabledMcpServers, MCP_SERVERS, parseMcpMode, parseMcpServers, type McpServerId, type McpRunServer } from "./mcp-config.js";
@@ -357,7 +357,8 @@ export async function createProductionServer() {
     throw new Error("OPENROUTER_API_KEY is required when run-time Jev classification is enabled");
   }
   const jevClassifierMaxCalls = positiveInteger(process.env.PI_AGENT_JEV_CLASSIFIER_MAX_CALLS, 8);
-  const router = new JevRouter({ mode: jevMode as JevMode, apiKey: process.env.OPENROUTER_API_KEY,
+  const routeProvider = parseRouteProvider(process.env.PI_AGENT_ROUTE_PROVIDER, configuredProviders);
+  const router = new JevRouter({ mode: jevMode as JevMode, provider: routeProvider, apiKey: process.env.OPENROUTER_API_KEY,
     admit: (id, text) => {
       if (!budgetLedger || !trustedProfile) return { settle: () => {} };
       const price = JSON.parse(process.env.PI_AGENT_MODEL_PRICES_JSON ?? "{}")["openrouter/typesafe/jev-1.13"];

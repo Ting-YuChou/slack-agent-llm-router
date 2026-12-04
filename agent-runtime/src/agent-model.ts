@@ -21,6 +21,18 @@ export interface AgentModelSpec {
   compat?: Record<string, unknown>;
 }
 
+// Thinking is always on for these models, so "off" and "minimal" are not offered.
+const CLAUDE_5_5_THINKING: Record<string, string | null> = {
+  off: null, minimal: null, low: "low", medium: "medium",
+  high: "high", xhigh: "xhigh", max: "max",
+};
+/**
+ * A subset of Pi 1.0.1's own entries. With supportsMidConvoEffort Pi sends effort as a trailing system
+ * message, which validateAgentModelRequest checks, and drops thinking blocks whose history changed. The
+ * mid-conversation tool and system-message features stay off: a session's tools never change here.
+ */
+const CLAUDE_5_5_COMPAT = { supportsMidConvoEffort: true, forceAdaptiveThinking: true, supportsTemperature: false, supportsStrictTools: true };
+
 const MODELS: readonly AgentModelSpec[] = [
   {
     ref: "openai/gpt-5.6-luna",
@@ -63,21 +75,38 @@ const MODELS: readonly AgentModelSpec[] = [
     compat: { supportsStrictMode: true, supportsOpenAIGrammarTools: true },
   },
   {
-    ref: "anthropic/claude-sonnet-4-6",
+    ref: "anthropic/claude-sonnet-5-5",
     provider: "anthropic",
-    id: "claude-sonnet-4-6",
-    name: "Claude Sonnet 4.6",
+    id: "claude-sonnet-5-5",
+    name: "Claude Sonnet 5.5",
     api: "anthropic-messages",
     credentialEnv: "ANTHROPIC_API_KEY",
     gatewayPath: "/anthropic/v1/messages",
     upstreamUrl: "https://api.anthropic.com/v1/messages",
     reasoningEffort: "max",
     input: ["text", "image"],
-    cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+    cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
     contextWindow: 1_000_000,
     maxTokens: 128_000,
-    thinkingLevelMap: { max: "max" },
-    compat: { forceAdaptiveThinking: true, supportsStrictTools: true },
+    thinkingLevelMap: CLAUDE_5_5_THINKING,
+    compat: CLAUDE_5_5_COMPAT,
+  },
+  {
+    ref: "anthropic/claude-opus-5-5",
+    provider: "anthropic",
+    id: "claude-opus-5-5",
+    name: "Claude Opus 5.5",
+    api: "anthropic-messages",
+    credentialEnv: "ANTHROPIC_API_KEY",
+    gatewayPath: "/anthropic/v1/messages",
+    upstreamUrl: "https://api.anthropic.com/v1/messages",
+    reasoningEffort: "max",
+    input: ["text", "image"],
+    cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+    thinkingLevelMap: CLAUDE_5_5_THINKING,
+    compat: CLAUDE_5_5_COMPAT,
   },
   {
     ref: "opencode-go/deepseek-v4-pro",

@@ -315,14 +315,14 @@ test("a new session binds its allowlisted model and the same thread cannot switc
     thread_ts: "model-thread",
     user_id: "U1",
     prompt: "fix it",
-    model: "anthropic/claude-sonnet-4-6",
+    model: "anthropic/claude-sonnet-5-5",
   });
 
-  assert.deepEqual(calls.startedModels, ["anthropic/claude-sonnet-4-6"]);
-  assert.equal(orchestrator.getRun(first.run_id).model, "claude-sonnet-4-6");
+  assert.deepEqual(calls.startedModels, ["anthropic/claude-sonnet-5-5"]);
+  assert.equal(orchestrator.getRun(first.run_id).model, "claude-sonnet-5-5");
   assert.equal(orchestrator.getRun(first.run_id).provider, "anthropic");
   assert.equal(orchestrator.lookupSession({ team_id: "T1", channel_id: "C1", thread_ts: "model-thread" })?.model_ref,
-    "anthropic/claude-sonnet-4-6");
+    "anthropic/claude-sonnet-5-5");
 
   process.emit(SETTLED);
   await terminalRun(orchestrator, first.run_id);
@@ -352,7 +352,7 @@ test("a model without a configured provider key is rejected before creating a wo
 
   await assert.rejects(orchestrator.createSession({
     team_id: "T", channel_id: "C", thread_ts: "missing-key", user_id: "U", prompt: "fix",
-    model: "anthropic/claude-sonnet-4-6",
+    model: "anthropic/claude-sonnet-5-5",
   }), (error: unknown) => {
     assert.equal((error as { code?: string }).code, "provider_not_configured");
     assert.equal((error as { statusCode?: number }).statusCode, 503);
@@ -1225,10 +1225,10 @@ test("publicRun strips host artifact paths from every attempt", () => {
 });
 
 test("auto-routing falls back to a configured model when Luna is not configured", async () => {
-  const { orchestrator, calls } = fixture({ route: async () => { throw new Error("jev down"); } }, undefined, undefined, { availableModelRefs: ["anthropic/claude-sonnet-4-6"] });
+  const { orchestrator, calls } = fixture({ route: async () => { throw new Error("jev down"); } }, undefined, undefined, { availableModelRefs: ["anthropic/claude-sonnet-5-5"] });
   await orchestrator.createSession({ team_id: "T", channel_id: "C", thread_ts: "fallback-configured", user_id: "U", prompt: "fix" });
   await waitFor(() => calls.startedModels.length, count => count > 0, () => "no process started");
-  assert.equal(calls.startedModels[0], "anthropic/claude-sonnet-4-6");
+  assert.equal(calls.startedModels[0], "anthropic/claude-sonnet-5-5");
 });
 
 test("a worktree over its disk quota fails the run as disk_quota_exceeded and rolls back", async () => {

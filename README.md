@@ -492,7 +492,8 @@ Try these two paths:
   previous Slack thread messages.
 - `/llm agent --model openai/gpt-5.6-sol 找出測試問題` — creates a session fixed
   to Sol at `max` effort. Other explicit choices are `openai/gpt-5.6-luna`,
-  `anthropic/claude-sonnet-4-6`, and `opencode-go/deepseek-v4-pro`.
+  `anthropic/claude-sonnet-5-5`, `anthropic/claude-opus-5-5`, and
+  `opencode-go/deepseek-v4-pro`.
   Explicit-model sessions stay fixed. Automatic sessions can choose Luna or
   Sol again for each follow-up run.
 - `/llm agent /skill:test-gap 找出一個測試缺口並修正` — explicitly invokes
