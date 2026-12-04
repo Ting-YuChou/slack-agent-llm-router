@@ -269,6 +269,35 @@ test("delivery: an empty diff completes without a delivery card", async () => {
   assert.equal(commits, 0);
 });
 
+test("no changes: an implement run whose writer edits nothing ends with its answer, unverified, without the gate or a delivery card", async () => {
+  const { run, deliveryCard, commits, gradeCalls, dirty } = await runScenario({ name: "no changes", profile, deliveryApproval: true, delivery: "approve",
+    verify: [new Error("an unchanged worktree must not be verified")],
+    attempts: [{ files: {}, records: [...piTurn("stop", "The counter starts at 1, so the test expects 2."), settledRecord] }],
+    expect: { status: "completed", committed: false } });
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  assert.equal(run.answer, "The counter starts at 1, so the test expects 2.");
+  assert.equal(run.verification_status, "skipped_no_changes");
+  assert.equal(run.grader_status, "skipped_no_changes");
+  assert.equal(deliveryCard, undefined);
+  assert.equal(commits, 0); assert.equal(gradeCalls, 0); assert.equal(dirty, "");
+  assert.equal(run.commit, undefined);
+});
+
+test("no changes: a repair that reverts the candidate ends the same way", async () => {
+  const { run, prompts, commits, gradeCalls } = await runScenario({ name: "repair reverts", profile, verify: ["failed", new Error("an unchanged worktree must not be verified")],
+    attempts: [
+      { files: { "src/a.js": "broken\n" }, records: [...piTurn("stop", "Fixed"), settledRecord] },
+      { files: { "src/a.js": "export const a = 1;\n" }, records: [...piTurn("stop", "Reverted; the original code was right."), settledRecord] },
+    ],
+    expect: { status: "completed", committed: false } });
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  assert.equal(prompts.length, 2);
+  assert.equal(run.answer, "Reverted; the original code was right.");
+  assert.equal(run.verification_status, "skipped_no_changes");
+  assert.deepEqual(run.attempts?.map(attempt => attempt.verification_status), ["failed", "skipped_no_changes"]);
+  assert.equal(commits, 0); assert.equal(gradeCalls, 0);
+});
+
 test("S22 a fixer formats the candidate before verification, so the first attempt passes and delivers the fixed diff", async () => {
   const format = async (workspace: string) => {
     const file = path.join(workspace, "src", "a.js");

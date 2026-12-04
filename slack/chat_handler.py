@@ -56,6 +56,8 @@ from slack.conversation import (
 )
 from slack.bot_agent import (
     AGENT_START_ERROR_TEXT,
+    NO_CHANGES_LABEL,
+    NO_CHANGES_STATUS,
     UNVERIFIED_LABEL,
     AgentFollowupFlags,
     _agent_auth_error_text,
@@ -1034,11 +1036,16 @@ class SlackMessageHandler:
             )
         if result.get("verification_status") or result.get("grader_status"):
             verification = result.get("verification_status", "pending")
+            grader = result.get("grader_status", "pending")
             if verification == "unverified":
                 verification = UNVERIFIED_LABEL
+            if verification == NO_CHANGES_STATUS:
+                verification = NO_CHANGES_LABEL
+            if grader == NO_CHANGES_STATUS:
+                grader = NO_CHANGES_LABEL
             detail_sections.append(
                 f"*Verification:* {verification} / "
-                f"*Grader:* {result.get('grader_status', 'pending')} / "
+                f"*Grader:* {grader} / "
                 f"*Phase:* {result.get('phase', 'unknown')}"
             )
         if result.get("workflow_mode") == "structured":

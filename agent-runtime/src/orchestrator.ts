@@ -11,8 +11,8 @@ import { interruptRestartedRun, type RuntimeStateStore } from "./runtime-state.j
 import { appendRunEvent, eventsAfter } from "./run-events.js";
 import { workflowMode, type InvestigationDegraded, type WorkflowMode, type WorkflowNode } from "./structured-workflow.js";
 import { WorkflowBudget } from "./workflow-budget.js";
-import type { Candidate, GateInput, GateResult, GateTiming } from "./quality-gate.js";
-import { classifyGateError, failureCause, type RunFailure } from "./error-taxonomy.js";
+import { NO_CHANGES_STATUS, type Candidate, type GateInput, type GateResult, type GateTiming } from "./quality-gate.js";
+import { classifyGateError, failureCause, HarnessError, type RunFailure } from "./error-taxonomy.js";
 import { promptTelemetry, renderPrompt } from "./prompts.js";
 import type { FixResult } from "./fixers.js";
 import { computeHarnessMetrics, type HarnessMetrics } from "./harness-metrics.js";
@@ -1254,7 +1254,8 @@ export class CodingAgentOrchestrator {
       try {
         await this.quality.execution(workflow.executionId, run.run_id, "implementation", workflow.attempt, "end", session.process.queueMs);
         workflow.budget.check();
-        try { await this.worktrees.inspectDiff(session.worktreePath, DEFAULT_DIFF_LIMITS); }
+        let diff: Awaited<ReturnType<Worktrees["inspectDiff"]>>;
+        try { diff = await this.worktrees.inspectDiff(session.worktreePath, DEFAULT_DIFF_LIMITS); }
         catch (error) {
           if (!(error instanceof DiffLimitError) || workflow.attempt > (this.quality.maxRepairs ?? 0)) throw error;
           workflow.attempt++; workflow.executionId = randomUUID(); workflow.checking = false;
@@ -1263,35 +1264,46 @@ export class CodingAgentOrchestrator {
           this.setPhase(run, "repairing"); await this.persistState();
           await this.startExecution(session, run, workflow, renderPrompt("diff-limit-repair", { requirement: workflow.requirement, limit: error.message.slice(0, 200) })); return;
         }
-        this.setPhase(run, "verifying"); await this.persistState();
-        workflow.operation = this.quality.evaluate(input);
-        const result = await workflow.operation; workflow.operation = undefined;
-        if (workflow.controller.signal.aborted || isTerminal(run.status) || this.terminalClaims.has(run.run_id)) return;
-        workflow.budget.check();
-        run.grader_findings = result.grade?.findings;
-        run.verification_status = result.verification.status; run.grader_status = result.grade?.status ?? "pending";
-        Object.assign(run.attempts!.at(-1)!, { candidate_hash: result.candidate.hash, verification_status: run.verification_status, grader_status: run.grader_status, artifact: result.candidate.artifact,
-          ...(result.candidate.fixes?.length ? { fixes: result.candidate.fixes } : {}), ...(result.candidate.fixer_cause ? { fixer_cause: result.candidate.fixer_cause } : {}),
-          ...(result.timing ? { gate_timing: result.timing } : {}) });
-        if (result.action === "repair") {
-          workflow.attempt++; workflow.executionId = randomUUID(); workflow.checking = false;
-          this.notifyTrace(run.run_id, { type: "repair", attempt: workflow.attempt, reason: repairReason(result) });
-          this.setPhase(run, "repairing"); await this.persistState();
-          await this.startExecution(session, run, workflow, result.repair_prompt!); return;
-        }
-        if (result.action === "fail") {
-          if (result.failure?.code === "scope_violation") {
-            await this.failRun(session, run, { code: "scope_violation", message: `Changes outside the allowed paths were not delivered: ${result.failure.files.slice(0, 10).join(", ")}` }); return;
+        if (!diff.files.length && !diff.bytes) {
+          // Nothing to verify or grade: the run ends with the writer's answer, reported as unverified rather than passed.
+          if (!await this.releaseWriter(session, run)) return;
+          // As assertUnchanged does for a verified candidate: nothing may appear once the writer is stopped.
+          const after = await this.worktrees.inspectDiff(session.worktreePath, DEFAULT_DIFF_LIMITS);
+          if (after.files.length || after.bytes) throw new HarnessError("candidate_changed", "candidate_changed_after_writer_finished");
+          run.grader_findings = undefined;
+          run.verification_status = NO_CHANGES_STATUS; run.grader_status = NO_CHANGES_STATUS;
+          Object.assign(run.attempts!.at(-1)!, { verification_status: NO_CHANGES_STATUS, grader_status: NO_CHANGES_STATUS });
+        } else {
+          this.setPhase(run, "verifying"); await this.persistState();
+          workflow.operation = this.quality.evaluate(input);
+          const result = await workflow.operation; workflow.operation = undefined;
+          if (workflow.controller.signal.aborted || isTerminal(run.status) || this.terminalClaims.has(run.run_id)) return;
+          workflow.budget.check();
+          run.grader_findings = result.grade?.findings;
+          run.verification_status = result.verification.status; run.grader_status = result.grade?.status ?? "pending";
+          Object.assign(run.attempts!.at(-1)!, { candidate_hash: result.candidate.hash, verification_status: run.verification_status, grader_status: run.grader_status, artifact: result.candidate.artifact,
+            ...(result.candidate.fixes?.length ? { fixes: result.candidate.fixes } : {}), ...(result.candidate.fixer_cause ? { fixer_cause: result.candidate.fixer_cause } : {}),
+            ...(result.timing ? { gate_timing: result.timing } : {}) });
+          if (result.action === "repair") {
+            workflow.attempt++; workflow.executionId = randomUUID(); workflow.checking = false;
+            this.notifyTrace(run.run_id, { type: "repair", attempt: workflow.attempt, reason: repairReason(result) });
+            this.setPhase(run, "repairing"); await this.persistState();
+            await this.startExecution(session, run, workflow, result.repair_prompt!); return;
           }
-          if (result.grade?.cause) run.grader_cause = result.grade.cause;
-          const cause = result.failure?.code === "verification_failed" ? result.failure.cause_code : undefined;
-          await this.failRun(session, run, { code: "verification_failed", message: "Candidate retained as an isolated artifact; verification/grading did not pass", ...(cause ? { cause_code: cause } : {}) }); return;
+          if (result.action === "fail") {
+            if (result.failure?.code === "scope_violation") {
+              await this.failRun(session, run, { code: "scope_violation", message: `Changes outside the allowed paths were not delivered: ${result.failure.files.slice(0, 10).join(", ")}` }); return;
+            }
+            if (result.grade?.cause) run.grader_cause = result.grade.cause;
+            const cause = result.failure?.code === "verification_failed" ? result.failure.cause_code : undefined;
+            await this.failRun(session, run, { code: "verification_failed", message: "Candidate retained as an isolated artifact; verification/grading did not pass", ...(cause ? { cause_code: cause } : {}) }); return;
+          }
+          // Writers are kept for reuse only under a trusted profile, so only runs with a workflow can hold one.
+          if (!await this.releaseWriter(session, run)) return;
+          const assertStarted = performance.now();
+          try { await this.quality.assertUnchanged(result.candidate, input); }
+          finally { const attempt = run.attempts!.at(-1)!; attempt.gate_timing = { ...attempt.gate_timing, assert_unchanged_ms: elapsedMs(assertStarted) }; }
         }
-        // Writers are kept for reuse only under a trusted profile, so only runs with a workflow can hold one.
-        if (!await this.releaseWriter(session, run)) return;
-        const assertStarted = performance.now();
-        try { await this.quality.assertUnchanged(result.candidate, input); }
-        finally { const attempt = run.attempts!.at(-1)!; attempt.gate_timing = { ...attempt.gate_timing, assert_unchanged_ms: elapsedMs(assertStarted) }; }
         workflow.controller.signal.throwIfAborted();
         this.setPhase(run, "finalizing"); await this.persistState();
       } catch (error) {
@@ -1342,8 +1354,11 @@ export class CodingAgentOrchestrator {
       session.baselineCommit = commit;
       run.changed_files = diff.files;
       run.diff_stat = diff.stat;
-      run.commit = commit;
-      run.cherry_pick = `git cherry-pick ${commit}`;
+      // An empty diff commits nothing, so HEAD is not this run's commit and there is nothing to apply.
+      if (diff.files.length || diff.bytes) {
+        run.commit = commit;
+        run.cherry_pick = `git cherry-pick ${commit}`;
+      }
       this.pushEvent(run, { type: "diff", files: diff.files, stat: diff.stat, bytes: diff.bytes });
       this.updateRun(run, "completed");
       // A workflow delivery restored after a restart has no in-memory state, only its execution status.

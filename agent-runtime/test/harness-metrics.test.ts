@@ -45,6 +45,24 @@ test("a run repaired once and then delivered counts as a repair success, not a f
   assert.deepEqual([metrics.wall_s, metrics.active_s, metrics.human_wait_s], [90, 60, 30]);
 });
 
+test("a first attempt that changed no files was never judged, so it has no verdicts", () => {
+  const metrics = computeHarnessMetrics(run({ verification_status: "skipped_no_changes", grader_status: "skipped_no_changes",
+    attempts: [{ attempt: 1, execution_id: "e1", verification_status: "skipped_no_changes", grader_status: "skipped_no_changes" }] }), now);
+  assert.equal(metrics.attempts, 1);
+  assert.equal(metrics.first_attempt_pass, null);
+  assert.equal(metrics.repair_success, null);
+});
+
+test("a repair that reverted to no changes is not a repair success", () => {
+  const metrics = computeHarnessMetrics(run({ verification_status: "skipped_no_changes", grader_status: "skipped_no_changes",
+    attempts: [
+      { attempt: 1, execution_id: "e1", verification_status: "failed", grader_status: "pending" },
+      { attempt: 2, execution_id: "e2", verification_status: "skipped_no_changes", grader_status: "skipped_no_changes" },
+    ] }), now);
+  assert.equal(metrics.first_attempt_pass, false);
+  assert.equal(metrics.repair_success, false);
+});
+
 test("a run that hit its tool limit on the first attempt fails both verdicts", () => {
   const metrics = computeHarnessMetrics(run({ status: "failed", execution_outcome: "limit_reached", tool_count: 41, limits: { maxTurns: 20, maxToolCalls: 40 },
     attempts: [{ attempt: 1, execution_id: "e1" }] }), now);

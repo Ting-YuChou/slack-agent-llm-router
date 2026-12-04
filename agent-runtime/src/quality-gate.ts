@@ -7,6 +7,11 @@ import { HarnessError, type CauseCode } from "./error-taxonomy.js";
 import { promptTelemetry, renderPrompt } from "./prompts.js";
 
 export type CheckStatus = "passed" | "failed" | "unknown";
+/**
+ * The verification and grader status of an implement attempt that changed no files: the gate never ran,
+ * so nothing was verified. Distinct from a pass and from a discussion's `not_applicable`.
+ */
+export const NO_CHANGES_STATUS = "skipped_no_changes";
 export interface VerificationCheck {
   name: string; status: CheckStatus; exit_code: number | null; duration_ms?: number; passed?: number | null; failed?: number | null; artifact?: string;
   /** The profile check's kind, for failure categories in analytics. */
