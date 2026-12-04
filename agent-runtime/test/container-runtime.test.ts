@@ -26,7 +26,7 @@ test("agent container is non-root, resource-limited, read-only, and internal-net
     gitMetadataPath: "/repo/.git",
     sessionStatePath: "/runtime/s1",
     gatewayUrl: "http://model-gateway:8080/v1",
-    modelRef: "anthropic/claude-sonnet-4-6",
+    modelRef: "anthropic/claude-sonnet-5-5",
     extensionPaths: ["/opt/pi/extensions/policy.ts", "/opt/pi/extensions/model-gateway.ts"],
     pluginPaths: ["/opt/pi/plugins/workspace-summary.ts"],
     skillPaths: ["/opt/pi/skills/test-gap/SKILL.md"],
@@ -40,7 +40,7 @@ test("agent container is non-root, resource-limited, read-only, and internal-net
     "--pids-limit 256", "--network pi-model-only",
     "--tmpfs /tmp:rw,noexec,nosuid,size=536870912",
     "--no-extensions", "--no-skills", "--no-prompt-templates",
-    "--mode rpc", "--provider anthropic", "--model claude-sonnet-4-6", "--thinking max",
+    "--mode rpc", "--provider anthropic", "--model claude-sonnet-5-5", "--thinking max",
   ]) assert.match(rendered, new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.doesNotMatch(rendered, /docker\.sock|OPENAI_API_KEY=[A-Za-z0-9_-]{30,}/);
   assert.match(rendered, new RegExp(`--env ANTHROPIC_API_KEY=${CREDENTIAL_PLACEHOLDER} `));

@@ -1,4 +1,4 @@
-import type { AgentReasoningEffort } from "./agent-model.js";
+import type { AgentProvider, AgentReasoningEffort } from "./agent-model.js";
 
 export type JevMode = "off" | "shadow" | "on";
 export interface RouteDecision {
@@ -15,13 +15,49 @@ export interface RouteDecision {
   reason?: string;
 }
 
+type Route = Pick<RouteDecision, "modelRef" | "effort">;
+/** The route for each confident label, and for everything Jev is unsure about. */
+interface RouteTable { read_only: Route; small_patch: Route; complex: Route; fallback: Route }
+
+const ROUTES = {
+  openai: {
+    read_only: { modelRef: "openai/gpt-5.6-luna", effort: "low" },
+    small_patch: { modelRef: "openai/gpt-5.6-luna", effort: "medium" },
+    complex: { modelRef: "openai/gpt-5.6-sol", effort: "high" },
+    fallback: { modelRef: "openai/gpt-5.6-luna", effort: "max" },
+  },
+  anthropic: {
+    read_only: { modelRef: "anthropic/claude-sonnet-5-5", effort: "low" },
+    small_patch: { modelRef: "anthropic/claude-sonnet-5-5", effort: "high" },
+    complex: { modelRef: "anthropic/claude-opus-5-5", effort: "high" },
+    fallback: { modelRef: "anthropic/claude-opus-5-5", effort: "medium" },
+  },
+} as const satisfies Partial<Record<AgentProvider, RouteTable>>;
+
+export type RouteProvider = keyof typeof ROUTES;
+export const ROUTE_PROVIDERS = Object.keys(ROUTES) as RouteProvider[];
+
+export function routesFor(provider: RouteProvider): Route[] {
+  return Object.values(ROUTES[provider]);
+}
+
+/** Reads PI_AGENT_ROUTE_PROVIDER: whose models unpinned runs use. An explicit choice must be reachable. */
+export function parseRouteProvider(value: string | undefined, configured: Iterable<string>): RouteProvider {
+  const provider = value?.trim();
+  if (!provider) return "openai";
+  if (!ROUTE_PROVIDERS.includes(provider as RouteProvider)) throw new Error("PI_AGENT_ROUTE_PROVIDER must be openai or anthropic");
+  if (![...configured].includes(provider)) throw new Error(`PI_AGENT_ROUTE_PROVIDER ${provider} is not a configured provider`);
+  return provider as RouteProvider;
+}
+
 export class JevRouter {
-  constructor(private readonly options: { mode: JevMode; apiKey?: string; fetchFn?: typeof fetch; timeoutMs?: number; admit?: (id: string, text: string) => { settle(cost: number | null): void } }) {
+  constructor(private readonly options: { mode: JevMode; provider?: RouteProvider; apiKey?: string; fetchFn?: typeof fetch; timeoutMs?: number; admit?: (id: string, text: string) => { settle(cost: number | null): void } }) {
     if (options.mode !== "off" && !options.apiKey) throw new Error("OPENROUTER_API_KEY is required when Jev is enabled");
   }
 
   async route(routingText?: string, workflowId?: string): Promise<RouteDecision> {
-    const fallback: RouteDecision = { modelRef: "openai/gpt-5.6-luna", effort: "max", source: "fallback" };
+    const routes: RouteTable = ROUTES[this.options.provider ?? "openai"];
+    const fallback: RouteDecision = { ...routes.fallback, source: "fallback" };
     if (this.options.mode === "off") return { ...fallback, source: "off" };
     const text = routingText?.trim();
     if (!text || text.length > 4_000) return { ...fallback, reason: "missing_or_oversized_text" };
@@ -64,7 +100,7 @@ export class JevRouter {
         throw new Error("jev_invalid_response");
       }
       const probability = probabilities[label];
-      const recommended = probability >= 0.9 ? routeFor(label) : fallback;
+      const recommended = probability >= 0.9 ? routeFor(routes, label) : fallback;
       const metadata: RouteDecision = {
         ...(this.options.mode === "on" ? recommended : fallback),
         source: this.options.mode === "shadow" ? "shadow" : probability >= 0.9 && label !== "unclear" ? "jev" : "fallback",
@@ -83,11 +119,9 @@ export class JevRouter {
   }
 }
 
-function routeFor(label: string): RouteDecision {
-  if (label === "read_only") return { modelRef: "openai/gpt-5.6-luna", effort: "low", source: "jev" };
-  if (label === "small_patch") return { modelRef: "openai/gpt-5.6-luna", effort: "medium", source: "jev" };
-  if (label === "complex") return { modelRef: "openai/gpt-5.6-sol", effort: "high", source: "jev" };
-  return { modelRef: "openai/gpt-5.6-luna", effort: "max", source: "fallback" };
+function routeFor(routes: RouteTable, label: string): RouteDecision {
+  if (label === "read_only" || label === "small_patch" || label === "complex") return { ...routes[label], source: "jev" };
+  return { ...routes.fallback, source: "fallback" };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

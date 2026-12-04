@@ -456,7 +456,7 @@ test("real Pi requests pass the gateway allowlist and bash children cannot read 
     assert.ok(!events.some((event) => event.type === "error"), JSON.stringify(events));
 
     settled = new Promise<void>((resolve) => { resolveSettled = resolve; });
-    piProcess.prompt("run-2", "Say hello.", { modelRef: "anthropic/claude-sonnet-4-6", effort: "max", source: "jev" });
+    piProcess.prompt("run-2", "Say hello.", { modelRef: "anthropic/claude-sonnet-5-5", effort: "max", source: "jev" });
     await settled;
     assert.ok(events.some((event) => event.type === "answer" && event.text.includes("anthropic-ok")), JSON.stringify(events));
 
@@ -488,6 +488,80 @@ test("real Pi requests pass the gateway allowlist and bash children cannot read 
       assert.ok([request.headers.authorization, request.headers["x-api-key"]].some((value) => value === "Bearer fake-run-token-value" || value === "fake-run-token-value"), JSON.stringify(request.headers));
     }
     assert.doesNotMatch(toolOutput, /fake-run-token-value/);
+  } finally {
+    await piProcess?.close();
+    await command("docker", ["stop", gateway]).catch(() => "");
+    await command("docker", ["network", "rm", network]).catch(() => "");
+    await worktrees.remove(isolated.path).catch(() => undefined);
+  }
+});
+
+test("real Pi sends Claude 5.5 requests the gateway accepts at each routed effort", { skip: !enabled, timeout: 120_000 }, async () => {
+  const { allowedAnthropicBeta, sanitizeAgentRequest } = await import("../src/gateway-request-policy.js");
+  const { validateAgentModelRequest } = await import("../src/model-gateway.js");
+  const { resolveAgentModel } = await import("../src/agent-model.js");
+  const suffix = Math.random().toString(16).slice(2, 10);
+  const network = `pi-claude-${suffix}`;
+  const gateway = `model-gateway-${suffix}`;
+  const repo = await mkdtemp(path.join(tmpdir(), "pi-claude-repo-"));
+  const worktreeRoot = await mkdtemp(path.join(tmpdir(), "pi-claude-worktrees-"));
+  const sessionStatePath = await mkdtemp(path.join(tmpdir(), "pi-claude-state-"));
+  const recordDir = await mkdtemp(path.join(tmpdir(), "pi-claude-record-"));
+  await command("chmod", ["777", recordDir]);
+  await command("git", ["init", "-b", "main"], repo);
+  await writeFile(path.join(repo, "README.md"), "base\n");
+  await command("git", ["add", "README.md"], repo);
+  await command("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"], repo);
+  const worktrees = new WorktreeManager({ repoPath: repo, worktreeRoot, baseRef: "HEAD" });
+  const isolated = await worktrees.create(`claude-${suffix}`);
+  const routes = [
+    { modelRef: "anthropic/claude-sonnet-5-5", effort: "medium", source: "jev" },
+    { modelRef: "anthropic/claude-sonnet-5-5", effort: "low", source: "jev" },
+    { modelRef: "anthropic/claude-opus-5-5", effort: "high", source: "jev" },
+  ] as const;
+  const gatewayScript = fakeGatewayScript(scriptedTurns(routes.map((route, index) => ({
+    kind: "anthropic_text" as const, text: `claude-ok-${index}`, expect: { model: resolveAgentModel(route.modelRef).id },
+  }))), { recordPath: "/record/requests.jsonl" });
+
+  let piProcess: DockerPiProcess | undefined;
+  try {
+    await command("docker", ["network", "create", "--internal", network]);
+    await command("docker", ["run", "--detach", "--rm", "--name", gateway, "--network", network, "--network-alias", "model-gateway", "--mount", `type=bind,src=${recordDir},dst=/record`, FAKE_GATEWAY_IMAGE, "node", "-e", gatewayScript]);
+    await waitForContainerHealthz(gateway);
+    const events: PublicRunEvent[] = [];
+    let resolveSettled!: () => void;
+    piProcess = new DockerPiProcess(
+      {
+        name: `pi-claude-${suffix}`, image: AGENT_TEST_IMAGE, network, worktreePath: isolated.path,
+        gitMetadataPath: isolated.gitDir, sessionStatePath, gatewayUrl: "http://model-gateway:8080",
+        modelRef: routes[0].modelRef,
+        extensionPaths: ["/opt/pi/extensions/policy.ts", "/opt/pi/extensions/model-gateway.ts", "/opt/pi/extensions/secret-env.ts"],
+        pluginPaths: [], skillPaths: [], toolNames: ["read", "write", "edit", "bash", "grep", "find", "ls"],
+        user: `${process.getuid?.()}:${process.getgid?.()}`,
+      },
+      () => "fake-run-token-value",
+      (event) => { events.push(event); if (event.type === "settled" || event.type === "error") resolveSettled(); },
+    );
+    for (const [index, route] of routes.entries()) {
+      const settled = new Promise<void>((resolve) => { resolveSettled = resolve; });
+      piProcess.prompt(`run-${index}`, "Say hello.", route);
+      await settled;
+      assert.ok(events.some((event) => event.type === "answer" && event.text.includes(`claude-ok-${index}`)), JSON.stringify(events));
+    }
+    const requests = (await readFile(path.join(recordDir, "requests.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(requests.length, routes.length);
+    for (const [index, request] of requests.entries()) {
+      const { modelRef, effort } = routes[index];
+      const model = resolveAgentModel(modelRef);
+      assert.equal(validateAgentModelRequest(request.body, model, effort), true, JSON.stringify(request.body));
+      assert.equal(validateAgentModelRequest(request.body, model, "max"), false);
+      assert.equal(sanitizeAgentRequest("anthropic-messages", request.body).ok, true, JSON.stringify(sanitizeAgentRequest("anthropic-messages", request.body)));
+      assert.equal(request.body.thinking.type, "adaptive");
+      assert.equal("temperature" in request.body, false);
+      const beta = String(request.headers["anthropic-beta"]).split(",").map((item) => item.trim());
+      assert.ok(beta.includes("mid-conversation-output-config-2026-07-01"), beta.join());
+      assert.equal(allowedAnthropicBeta(beta.join(",")), beta.join(","));
+    }
   } finally {
     await piProcess?.close();
     await command("docker", ["stop", gateway]).catch(() => "");

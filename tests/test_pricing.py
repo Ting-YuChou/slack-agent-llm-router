@@ -44,7 +44,7 @@ def test_checked_in_prices_match_the_official_tables():
     router = _router_from("config.yaml")
 
     gpt5 = router.models["gpt-5"].pricing
-    sonnet = router.models["claude-sonnet-4-6"].pricing
+    sonnet = router.models["claude-sonnet-5-5"].pricing
     assert (gpt5.input, gpt5.cached_input, gpt5.output) == (1.25, 0.125, 10.0)
     assert (
         sonnet.input,
@@ -52,7 +52,7 @@ def test_checked_in_prices_match_the_official_tables():
         sonnet.output,
         sonnet.cache_write_5m,
         sonnet.cache_write_1h,
-    ) == (3.0, 0.30, 15.0, 3.75, 6.0)
+    ) == (2.0, 0.10, 10.0, 2.5, 4.0)
 
 
 def test_unpriced_paid_model_warns_and_counts(caplog):
@@ -384,8 +384,8 @@ def test_default_bonus_models_keep_the_old_names():
     )
 
     assert router.scoring["default_bonus_models"] == ["gpt-5"]
-    assert router.scoring["enterprise_bonus_models"] == ["claude-sonnet-4-6"]
-    assert router.scoring["difficult_task_bonus_models"] == ["claude-sonnet-4-6"]
+    assert router.scoring["enterprise_bonus_models"] == ["claude-sonnet-5-5"]
+    assert router.scoring["difficult_task_bonus_models"] == ["claude-sonnet-5-5"]
     assert math.isclose(float(router.scoring["gpt5_default_bonus"]), 3.0)
     assert math.isclose(float(router.scoring["sonnet_enterprise_bonus"]), 12.0)
 

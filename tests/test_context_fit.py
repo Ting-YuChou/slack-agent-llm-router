@@ -100,7 +100,7 @@ class TestModelConfigWindow:
             "mistral-7b": (8192, None),
             "llama-3.1-70b": (128000, None),
             "gpt-5": (128000, None),
-            "claude-sonnet-4-6": (1_000_000, 128_000),
+            "claude-sonnet-5-5": (1_000_000, 128_000),
         }
         raw_models = payload["router"]["models"]
         for name, model in models.models.items():

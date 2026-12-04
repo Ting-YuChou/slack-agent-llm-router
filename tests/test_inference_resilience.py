@@ -885,6 +885,7 @@ async def test_deadline_spent_before_any_model_call_is_a_stage_deadline():
 
 _APIConnectionError = type("APIConnectionError", (Exception,), {})
 _CHAINS = {"gpt-5": ["claude-sonnet-4-6"], "claude-sonnet-4-6": ["gpt-5"]}
+_SHIPPED_CHAINS = {"gpt-5": ["claude-sonnet-5-5"], "claude-sonnet-5-5": ["gpt-5"]}
 _MODELS = {
     "gpt-5": {
         "provider": "openai",
@@ -1355,7 +1356,7 @@ def test_shipped_configs_chain_gpt5_and_claude_both_ways(config_name):
     path = Path(__file__).resolve().parents[1] / "config" / config_name
     config = PlatformConfig.model_validate(yaml.safe_load(path.read_text()))
 
-    assert config.inference.fallback.chains == _CHAINS
+    assert config.inference.fallback.chains == _SHIPPED_CHAINS
     assert config.inference.scheduler.fallback_reserve_ratio == 0.3
     assert config.inference.scheduler.min_attempt_window_seconds == 1.0
     raw = yaml.safe_load(path.read_text())["inference"]["scheduler"]

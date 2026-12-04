@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { JevRouter } from "../src/jev-router.js";
+import { resolveAgentModel, supportsAgentEffort } from "../src/agent-model.js";
+import { JevRouter, parseRouteProvider, ROUTE_PROVIDERS, routesFor } from "../src/jev-router.js";
 
 function decision(choice: string, probability: number) {
   return new Response(JSON.stringify({
@@ -79,4 +80,58 @@ test("missing or oversized routing text never calls OpenRouter", async () => {
   assert.equal((await router.route(undefined)).effort, "max");
   assert.equal((await router.route("x".repeat(4001))).effort, "max");
   assert.equal(calls, 0);
+});
+
+test("the Anthropic route table keeps every decision on Claude", async () => {
+  const cases = [
+    { label: "read_only", modelRef: "anthropic/claude-sonnet-5-5", effort: "low", source: "jev" },
+    { label: "small_patch", modelRef: "anthropic/claude-sonnet-5-5", effort: "high", source: "jev" },
+    { label: "complex", modelRef: "anthropic/claude-opus-5-5", effort: "high", source: "jev" },
+    { label: "unclear", modelRef: "anthropic/claude-opus-5-5", effort: "medium", source: "fallback" },
+  ];
+  for (const expected of cases) {
+    const router = new JevRouter({ mode: "on", provider: "anthropic", apiKey: "key", fetchFn: async () => decision(expected.label, 0.95) });
+    const result = await router.route("current task");
+    assert.equal(result.modelRef, expected.modelRef, expected.label);
+    assert.equal(result.effort, expected.effort, expected.label);
+    assert.equal(result.source, expected.source, expected.label);
+  }
+});
+
+test("the Anthropic route table falls back to Claude when Jev is off, unsure, down or only observed", async () => {
+  const claude = { provider: "anthropic", apiKey: "key" } as const;
+  const results = await Promise.all([
+    new JevRouter({ mode: "off", provider: "anthropic" }).route("task"),
+    new JevRouter({ ...claude, mode: "on", fetchFn: async () => decision("complex", 0.89) }).route("task"),
+    new JevRouter({ ...claude, mode: "on", fetchFn: async () => { throw new Error("network failed"); } }).route("task"),
+    new JevRouter({ ...claude, mode: "shadow", fetchFn: async () => decision("complex", 0.98) }).route("task"),
+  ]);
+  assert.deepEqual(results.map(({ modelRef, effort, source }) => ({ modelRef, effort, source })), [
+    { modelRef: "anthropic/claude-opus-5-5", effort: "medium", source: "off" },
+    { modelRef: "anthropic/claude-opus-5-5", effort: "medium", source: "fallback" },
+    { modelRef: "anthropic/claude-opus-5-5", effort: "medium", source: "fallback" },
+    { modelRef: "anthropic/claude-opus-5-5", effort: "medium", source: "shadow" },
+  ]);
+  assert.equal(results[3]?.recommendedModelRef, "anthropic/claude-opus-5-5");
+  assert.equal(results[3]?.recommendedEffort, "high");
+});
+
+test("every routed model and effort is in the catalog", () => {
+  for (const provider of ROUTE_PROVIDERS) {
+    for (const { modelRef, effort } of routesFor(provider)) {
+      const model = resolveAgentModel(modelRef);
+      assert.equal(model.provider, provider);
+      assert.equal(supportsAgentEffort(model, effort), true, `${modelRef} ${effort}`);
+    }
+  }
+});
+
+test("the route provider defaults to OpenAI and must be known and configured", () => {
+  assert.equal(parseRouteProvider(undefined, ["openai"]), "openai");
+  assert.equal(parseRouteProvider("", ["openai"]), "openai");
+  assert.equal(parseRouteProvider("anthropic", ["openai", "anthropic"]), "anthropic");
+  assert.throws(() => parseRouteProvider("anthropic", ["openai"]), /PI_AGENT_ROUTE_PROVIDER anthropic is not a configured provider/);
+  assert.throws(() => parseRouteProvider("opencode-go", ["openai", "opencode-go"]), /PI_AGENT_ROUTE_PROVIDER must be openai or anthropic/);
+  // Existing deployments without OpenAI keep starting; only an explicit choice is checked.
+  assert.equal(parseRouteProvider(undefined, ["anthropic"]), "openai");
 });

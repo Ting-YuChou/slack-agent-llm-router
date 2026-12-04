@@ -980,7 +980,7 @@ class TestRuleBasedRoutingFilters:
         config["models"] = {
             **router_config["models"],
             # As shipped in config/config.yaml: no "general" or "coding".
-            "claude-sonnet-4-6": {
+            "claude-sonnet-5-5": {
                 "provider": "anthropic",
                 "max_tokens": 1000000,
                 "cost_per_token": 0.000015,
@@ -999,14 +999,14 @@ class TestRuleBasedRoutingFilters:
         config["routing_rules"] = [
             {
                 "condition": "user_tier == 'enterprise'",
-                "models": ["claude-sonnet-4-6", "gpt-5"],
-                "fallback": "claude-sonnet-4-6",
+                "models": ["claude-sonnet-5-5", "gpt-5"],
+                "fallback": "claude-sonnet-5-5",
             },
             *router_config["routing_rules"],
         ]
         router = self._build_router(config, policy)
         router.classifier.classify_query = lambda _query: (query_type, 0.95)
-        router.model_stats["claude-sonnet-4-6"] = {
+        router.model_stats["claude-sonnet-5-5"] = {
             "success_rate": 0.99,
             "avg_latency": 100,
         }
@@ -1023,7 +1023,7 @@ class TestRuleBasedRoutingFilters:
 
         decision, _eligible = await self._route(router, user_tier=UserTier.ENTERPRISE)
 
-        assert decision.selected_model == "claude-sonnet-4-6"
+        assert decision.selected_model == "claude-sonnet-5-5"
         assert "user_tier == 'enterprise'" in decision.routing_reason
 
     @pytest.mark.asyncio
@@ -1034,12 +1034,12 @@ class TestRuleBasedRoutingFilters:
         self, router_config, query_type
     ):
         router = self._build_enterprise_router(
-            router_config, {"blocked_models": ["claude-sonnet-4-6"]}, query_type
+            router_config, {"blocked_models": ["claude-sonnet-5-5"]}, query_type
         )
 
         decision, _eligible = await self._route(router, user_tier=UserTier.ENTERPRISE)
 
-        assert decision.selected_model != "claude-sonnet-4-6"
+        assert decision.selected_model != "claude-sonnet-5-5"
 
     @pytest.mark.asyncio
     async def test_rule_routing_skips_blocked_model(self, router_config):

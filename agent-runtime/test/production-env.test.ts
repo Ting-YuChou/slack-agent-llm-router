@@ -8,7 +8,7 @@ import { createProductionServer } from "../src/server.js";
 
 // Each case fails validation before any Docker call, mkdir or listener; the host coordinator lock lives in a private TMPDIR.
 const BASE = { AGENT_RUNTIME_TOKEN: "runtime-token", MODEL_GATEWAY_SIGNING_SECRET: "gateway-secret" };
-const KEYS = ["AGENT_RUNTIME_TOKEN", "MODEL_GATEWAY_SIGNING_SECRET", "PI_AGENT_JEV_MODE", "PI_AGENT_JEV_CLASSIFIER_MODE", "OPENROUTER_API_KEY", "PI_AGENT_MCP_MODE", "PI_AGENT_CONFIGURED_PROVIDERS", "PI_AGENT_REPO_PATH", "TMPDIR"];
+const KEYS = ["AGENT_RUNTIME_TOKEN", "MODEL_GATEWAY_SIGNING_SECRET", "PI_AGENT_JEV_MODE", "PI_AGENT_JEV_CLASSIFIER_MODE", "PI_AGENT_ROUTE_PROVIDER", "OPENROUTER_API_KEY", "PI_AGENT_MCP_MODE", "PI_AGENT_CONFIGURED_PROVIDERS", "PI_AGENT_REPO_PATH", "TMPDIR"];
 
 async function withEnv(env: Record<string, string>, run: () => Promise<void>) {
   const saved = Object.fromEntries(KEYS.map(key => [key, process.env[key]]));
@@ -30,6 +30,8 @@ for (const [name, env, message] of [
   ["Jev classification without an OpenRouter key", { ...BASE, PI_AGENT_JEV_CLASSIFIER_MODE: "on" }, /OPENROUTER_API_KEY is required/],
   ["the unreleased approved_write MCP mode", { ...BASE, PI_AGENT_MCP_MODE: "approved_write" }, /approved_write is not enabled/],
   ["an unknown MCP mode", { ...BASE, PI_AGENT_MCP_MODE: "write" }, /PI_AGENT_MCP_MODE must be off, read_only, or github_read_only/],
+  ["an unknown route provider", { ...BASE, PI_AGENT_ROUTE_PROVIDER: "google" }, /PI_AGENT_ROUTE_PROVIDER must be openai or anthropic/],
+  ["a route provider without a key", { ...BASE, PI_AGENT_ROUTE_PROVIDER: "anthropic", PI_AGENT_CONFIGURED_PROVIDERS: "openai" }, /PI_AGENT_ROUTE_PROVIDER anthropic is not a configured provider/],
   ["no configured model provider", { ...BASE, PI_AGENT_CONFIGURED_PROVIDERS: "nobody" }, /At least one Agent model provider must be configured/],
 ] as const) {
   test(`createProductionServer refuses to start with ${name}`, async () => {

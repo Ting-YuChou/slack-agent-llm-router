@@ -281,7 +281,13 @@ export function validateAgentModelRequest(body: unknown, model: AgentModelSpec, 
     return isRecord(body.reasoning) && body.reasoning.effort === effort;
   }
   if (model.api === "anthropic-messages") {
-    return isRecord(body.output_config) && body.output_config.effort === effort;
+    if (!isRecord(body.output_config)) return false;
+    if (model.compat?.supportsMidConvoEffort !== true) return body.output_config.effort === effort;
+    // Pi fixes the top-level effort at "low" for these models and sets the turn's effort in a final system message.
+    const last: unknown = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
+    return body.output_config.effort === "low" && isRecord(last) && last.role === "system"
+      && Array.isArray(last.content) && last.content.length === 0
+      && isRecord(last.output_config) && last.output_config.effort === effort;
   }
   return isRecord(body.thinking)
     && body.thinking.type === "enabled"

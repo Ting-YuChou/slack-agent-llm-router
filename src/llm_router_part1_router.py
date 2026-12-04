@@ -398,9 +398,9 @@ class ModelRouter:
             # Models that get each bonus (the names used to be hard-coded).
             "default_bonus_models": ["gpt-5"],
             "gpt5_default_bonus": 3.0,
-            "enterprise_bonus_models": ["claude-sonnet-4-6"],
+            "enterprise_bonus_models": ["claude-sonnet-5-5"],
             "sonnet_enterprise_bonus": 12.0,
-            "difficult_task_bonus_models": ["claude-sonnet-4-6"],
+            "difficult_task_bonus_models": ["claude-sonnet-5-5"],
             "sonnet_difficult_task_bonus": 10.0,
             "difficult_task_token_threshold": 50000,
             "local_simple_task_bonus": 12.0,
