@@ -1250,7 +1250,8 @@ export class CodingAgentOrchestrator {
     if (workflow && this.quality) {
       if (workflow.checking || this.terminalClaims.has(run.run_id) || isTerminal(run.status)) return;
       workflow.checking = true;
-      const input: GateInput = { run_id: run.run_id, worktree: session.worktreePath, baseline: session.baselineCommit, requirement: workflow.requirement, attempt: workflow.attempt, signal: workflow.controller.signal };
+      const input: GateInput = { run_id: run.run_id, worktree: session.worktreePath, baseline: session.baselineCommit, requirement: workflow.requirement, attempt: workflow.attempt, signal: workflow.controller.signal,
+        remainingMs: () => workflow.budget.remainingMs() };
       try {
         await this.quality.execution(workflow.executionId, run.run_id, "implementation", workflow.attempt, "end", session.process.queueMs);
         workflow.budget.check();

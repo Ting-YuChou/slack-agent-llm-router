@@ -1,7 +1,7 @@
 // Per-mode check runner. It runs as PID 1 of the credential-free verification container,
 // so checks (same uid) cannot kill or stop it; its stdout carries only check records.
 import { spawn } from "node:child_process";
-import { chmodSync, cpSync, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, cpSync, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import path from "node:path";
 
@@ -9,7 +9,9 @@ export const WORKSPACE = "/workspace/check";
 export const MAX_LOG_BYTES = 8 * 1024 * 1024;
 
 export interface RunnerCheck { name: string; file: string; argv: string[]; cwd: string; timeoutMs: number }
-export interface RunnerSpec { runner: "mode"; mode: "baseline" | "candidate"; baselinePaths: string[]; checks: RunnerCheck[] }
+/** A file written into the scratch workspace only, such as a grader's repro test; it must not exist there yet. */
+export interface RunnerFile { path: string; content: string }
+export interface RunnerSpec { runner: "mode"; mode: "baseline" | "candidate"; baselinePaths: string[]; checks: RunnerCheck[]; files?: RunnerFile[] }
 /** One line on the runner's stdout per finished check, in order. */
 export interface RunnerRecord { pi_verify: 1; seq: number; name: string; exit: number | null; timed_out: boolean; duration_ms: number; log_truncated: boolean; cause?: string }
 export interface ExecuteResult { exit: number | null; timedOut: boolean; logTruncated: boolean; cause?: string }
@@ -80,8 +82,24 @@ function writable(directory: string) {
   }
 }
 
-/** Copies the read-only candidate into a fresh workspace; baseline mode restores the trusted test/config paths. */
-export function prepareWorkspace(mode: RunnerSpec["mode"], baselinePaths: string[], checkCwd: string): string {
+/**
+ * Writes new files into a scratch workspace: never over anything already there, never through a symlink out of it.
+ * The workspace is a copy, so nothing written here reaches the candidate snapshot or the worktree.
+ */
+export function writeNewFiles(root: string, files: RunnerFile[]): void {
+  const base = realpathSync(root);
+  const inside = (target: string) => target === base || target.startsWith(base + path.sep);
+  for (const file of files) {
+    const target = path.resolve(base, file.path);
+    if (target === base || !inside(target)) throw new Error("Invalid scratch file path");
+    mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    if (!inside(realpathSync(path.dirname(target)))) throw new Error("Invalid scratch file path");
+    writeFileSync(target, file.content, { mode: 0o600, flag: "wx" });
+  }
+}
+
+/** Copies the read-only candidate into a fresh workspace; baseline mode restores the trusted test/config paths, then `files` are added. */
+export function prepareWorkspace(mode: RunnerSpec["mode"], baselinePaths: string[], checkCwd: string, files: RunnerFile[] = []): string {
   rmSync(WORKSPACE, { recursive: true, force: true });
   mkdirSync(WORKSPACE, { mode: 0o700 });
   cpSync("/candidate", WORKSPACE, { recursive: true, force: true, preserveTimestamps: false, mode: 0 });
@@ -95,6 +113,7 @@ export function prepareWorkspace(mode: RunnerSpec["mode"], baselinePaths: string
   writable(WORKSPACE);
   mkdirSync(path.join(WORKSPACE, "agent-runtime"), { recursive: true });
   if (!existsSync(path.join(WORKSPACE, "agent-runtime/node_modules"))) symlinkSync("/opt/pi/node_modules", path.join(WORKSPACE, "agent-runtime/node_modules"));
+  writeNewFiles(WORKSPACE, files);
   const cwd = path.resolve(WORKSPACE, checkCwd);
   if (cwd !== WORKSPACE && !cwd.startsWith(WORKSPACE + "/")) throw new Error("Invalid check cwd");
   return cwd;
@@ -162,7 +181,7 @@ export async function reap(): Promise<void> {
 }
 
 export const containerDeps: RunnerDeps = {
-  prepareWorkspace: (spec, check) => prepareWorkspace(spec.mode, spec.baselinePaths, check.cwd),
+  prepareWorkspace: (spec, check) => prepareWorkspace(spec.mode, spec.baselinePaths, check.cwd, spec.files),
   startServices, execute, reap,
   emit: line => { process.stdout.write(line); },
   now: () => performance.now(),

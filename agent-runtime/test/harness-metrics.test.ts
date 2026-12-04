@@ -140,3 +140,14 @@ test("runs without stage timing carry no stage keys", () => {
   const metrics = computeHarnessMetrics(run({ attempts: [{ attempt: 1, execution_id: "e1", verification_status: "passed", grader_status: "passed" }], writer_checks_calls: 1 }), now);
   for (const key of STAGE_KEYS) assert.equal(key in metrics, false, key);
 });
+
+test("repro time is summed over the attempts that ran grader repros, and absent otherwise", () => {
+  const metrics = computeHarnessMetrics(run({
+    attempts: [
+      { attempt: 1, execution_id: "e1", verification_status: "passed", grader_status: "needs_changes", gate_timing: { snapshot_ms: 300, verify_ms: 40_000, grade_ms: 70_000, repro_ms: 21_500 } },
+      { attempt: 2, execution_id: "e2", verification_status: "passed", grader_status: "passed", gate_timing: { snapshot_ms: 250, verify_ms: 38_000, grade_ms: 30_000 } },
+    ],
+  }), now);
+  assert.equal(metrics.repro_s, 21.5);
+  assert.equal("repro_s" in computeHarnessMetrics(run({ attempts: [{ attempt: 1, execution_id: "e1", verification_status: "passed", grader_status: "passed", gate_timing: { snapshot_ms: 1, grade_ms: 2 } }] }), now), false);
+});

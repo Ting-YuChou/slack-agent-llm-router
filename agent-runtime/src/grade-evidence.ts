@@ -38,6 +38,11 @@ async function lineCount(root: string, relative: string, cache: Map<string, numb
   return count;
 }
 
+/** Whether anything (file, directory or link) is at `relative` in the snapshot. */
+async function present(root: string, relative: string): Promise<boolean> {
+  try { await lstat(path.resolve(root, relative)); return true; } catch { return false; }
+}
+
 function citations(text: string): Array<{ path: string; line?: number }> {
   const found: Array<{ path: string; line?: number }> = [];
   for (const match of text.matchAll(CITATION)) {
@@ -61,6 +66,9 @@ export async function verifyGradeEvidence(grade: Grade, snapshotRoot: string, de
   for (const finding of grade.findings) {
     const state = await exists(finding.path, finding.line);
     if (state !== "ok") throw new Error(`Grader evidence ${finding.path}:${finding.line} does not exist in the candidate snapshot`);
+    // A repro adds a test; it never replaces the code or tests it is meant to judge.
+    const file = finding.repro?.file?.path;
+    if (file !== undefined && await present(snapshotRoot, file)) throw new Error(`Grader repro file ${file} already exists in the candidate snapshot; give the repro a new path`);
   }
   for (const criterion of grade.criteria) {
     if (!criterion.passed) continue;

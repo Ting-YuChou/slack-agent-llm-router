@@ -22,8 +22,8 @@ import { applyFixers, dockerFixerRunner, type RunFixer } from "./fixers.js";
 import type { Candidate } from "./quality-gate.js";
 import type { RouteDecision } from './jev-router.js';
 const exec = promisify(execFile);
-/** What the gate and run_checks need from a verifier; DockerVerifier in production. */
-export type QualityVerifier = Pick<DockerVerifier, "verify" | "stop">;
+/** What the gate and run_checks need from a verifier; DockerVerifier in production. Without `repro`, grader repros cannot run and stay unproven. */
+export type QualityVerifier = Pick<DockerVerifier, "verify" | "stop"> & Partial<Pick<DockerVerifier, "repro">>;
 
 export function createQualityServices(options: {
   control: ControlStore; session: (id: string) => string;
@@ -52,6 +52,8 @@ export function createQualityServices(options: {
   const graders = new Map<string, Set<GraderRunner>>();
   const grading = new Map<string, number>();
   const verifiers = new Map<string, QualityVerifier>();
+  // Grader repros of one run, possibly from parallel samples; stop removes their containers too.
+  const reproVerifiers = new Map<string, Set<QualityVerifier>>();
   const artifacts = new Map<string, string>();
   const executions = new Map<string, { parent: string; role: string; attempt: number; started_at: string }>();
   const fingerprint = `${options.checksum}:${options.image}:pi-1.8.0:readonly-v1:${graderTag}:luna-max:github-direct4:${options.githubMcp?.gatewayUrl ?? "off"}`;
@@ -150,6 +152,17 @@ export function createQualityServices(options: {
         if (left > 0) grading.set(input.run_id, left); else { grading.delete(input.run_id); tracing?.lifecycle(input.run_id, "grading", "end"); }
       }
     },
+    runRepro: async (candidate, repro, input) => {
+      const verifier = createVerifier(profile);
+      if (!verifier.repro) throw new Error("This verifier cannot run grader repros");
+      const running = reproVerifiers.get(input.run_id) ?? new Set<QualityVerifier>();
+      reproVerifiers.set(input.run_id, running); running.add(verifier);
+      try { return await verifier.repro(candidate, repro, input.signal); }
+      finally {
+        await verifier.stop(); running.delete(verifier);
+        if (!running.size && reproVerifiers.get(input.run_id) === running) reproVerifiers.delete(input.run_id);
+      }
+    },
     concurrentSamples: (wanted, input) => options.ledger.concurrentRoom(input.run_id, wanted),
     record: async (kind, payload, input) => {
       const location = artifacts.get(`${input.run_id}:${input.attempt}`);
@@ -181,6 +194,7 @@ export function createQualityServices(options: {
     resumeCheckpoint: id => options.control.get<{ updated_at: number }>('structured',id)?.updated_at ?? 0,
     stopDiscovery: id => runner.stop(id),
     stop: async id => { options.ledger.stop(id); await runner.stop(id); await writerChecks.stop(id); await verifiers.get(id)?.stop();
+      for (const verifier of reproVerifiers.get(id) ?? []) await verifier.stop();
       const stopped = await Promise.allSettled([...graders.get(id) ?? []].map(grader => grader.stop()));
       const failed = stopped.find(result => result.status === "rejected"); if (failed?.status === "rejected") throw failed.reason; },
     runChecks: request => writerChecks.run(request),

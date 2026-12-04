@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { CandidateStore, DockerVerifier, validateProfile } from '../src/verification.js';
+import { BudgetLedger } from '../src/budget-ledger.js';
+import { ControlStore } from '../src/ci-control.js';
+import type { GraderProcessFactory } from '../src/grader.js';
+import type { PublicRunEvent } from '../src/pi-rpc.js';
+import { createQualityServices } from '../src/workflow-runtime.js';
 
 test('real Docker verifier restores trusted tests and isolates credentials and snapshot writes', { skip: !process.env.PI_AGENT_VERIFICATION_TEST_IMAGE }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(),'docker-verifier-'));
@@ -96,4 +102,58 @@ test('real Docker fixer runs black in the verification image on the scratch work
     const { readFile } = await import('node:fs/promises');
     assert.equal(await readFile(path.join(workspace,'src/a.py'),'utf8'),'x = 1\n');
   } finally { await rm(workspace,{ recursive: true,force: true }); }
+});
+
+const reproEnabled = process.env.PI_AGENT_DOCKER_INTEGRATION === '1' && Boolean(process.env.PI_AGENT_VERIFICATION_TEST_IMAGE);
+test('real Docker gate runs grader repros in the verification image: a failing one blocks, a passing one is downgraded, neither reaches the worktree', { skip: reproEnabled ? false : 'needs PI_AGENT_DOCKER_INTEGRATION=1 and PI_AGENT_VERIFICATION_TEST_IMAGE (an image digest)' }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(),'docker-repro-'));
+  const repo = path.join(root,'repo'); await mkdir(path.join(repo,'src'),{ recursive: true }); await mkdir(path.join(repo,'tests'));
+  const git = (...args: string[]) => execFileSync('git',['-C',repo,...args]).toString().trim();
+  try {
+    git('init','-q'); await writeFile(path.join(repo,'src/add.cjs'),'module.exports = (a, b) => a + b;\n');
+    await writeFile(path.join(repo,'tests/add.test.cjs'),"require('node:test')('adds',()=>require('node:assert/strict').equal(require('../src/add.cjs')(1,1),2));\n");
+    git('add','.'); git('-c','user.name=Test','-c','user.email=t@example.com','commit','-qm','baseline'); const baseline = git('rev-parse','HEAD');
+    // The candidate still passes the trusted test but breaks negative numbers.
+    await writeFile(path.join(repo,'src/add.cjs'),'module.exports = (a, b) => Math.abs(a) + b;\n');
+    const profile = validateProfile({ id: 'docker-repro',repository: 'org/repo',image: process.env.PI_AGENT_VERIFICATION_TEST_IMAGE,rubric: ['correct'],allowedPaths: ['src/'],baselinePaths: ['tests'],checks: [
+      { name: 'node-tests',argv: ['node','--test','tests/add.test.cjs'],cwd: '.',timeoutMs: 60_000 },
+    ] });
+    const negative = { argv: ['node','--test','tests/repro_negative.test.cjs'],expect: 'add(-1, 1) should be 0',
+      file: { path: 'tests/repro_negative.test.cjs',content: "require('node:test')('negative',()=>require('node:assert/strict').equal(require('../src/add.cjs')(-1,1),0,'add(-1, 1) should be 0'));\n" } };
+    const positive = { argv: ['node','-e',"process.exit(require('./src/add.cjs')(2,3)===5?0:1)"],expect: 'never printed' };
+    const createGraderProcess: GraderProcessFactory = (_options,onEvent,onRecord) => ({
+      prompt: (_id,prompt) => {
+        const hash = /"candidate_hash":"([^"]+)"/.exec(prompt)?.[1];
+        const args = { status: 'needs_changes',candidate_hash: hash,criteria: [{ id: 'correct',passed: true,evidence: 'src/add.cjs:1 adds' }],findings: [
+          { path: 'src/add.cjs',line: 1,severity: 'error',reason: 'Math.abs drops the sign of a',repro: negative },
+          { path: 'src/add.cjs',line: 1,severity: 'error',reason: 'positive numbers might be wrong',repro: positive },
+        ] };
+        setImmediate(() => {
+          onRecord({ type: 'tool_execution_start',toolName: 'submit_grade',toolCallId: 'g1',args });
+          onRecord({ type: 'tool_execution_end',toolName: 'submit_grade',toolCallId: 'g1',isError: false });
+          onEvent({ type: 'settled',outcome: 'completed' } as PublicRunEvent);
+        });
+      },
+      close: async () => {},
+    });
+    const quality = createQualityServices({
+      control: new ControlStore(path.join(root,'control.db')),session: id => `session-${id}`,priorActive: new Map(),
+      repoPath: repo,worktreeRoot: path.join(root,'worktrees'),verificationBases: new Map(),profile,checksum: 'checksum',
+      root: path.join(root,'runtime'),image: 'unused-agent-image',network: 'none',gatewayUrl: 'http://gateway.invalid',token: () => 'token',
+      ledger: new BudgetLedger(path.join(root,'budget.db')),mapping: new Map(),phase: async () => {},createGraderProcess,
+    });
+    quality.prepare?.('run-repro','single');
+    const result = await quality.evaluate({ run_id: 'run-repro',worktree: repo,baseline,requirement: 'keep add correct',attempt: 1,signal: new AbortController().signal,remainingMs: () => 600_000 });
+    assert.equal(result.verification.status,'passed');
+    assert.equal(result.action,'repair');
+    const [proven,downgraded] = result.grade!.findings;
+    assert.equal(proven?.severity,'error'); assert.equal(proven?.proof?.reason,'repro_failed',JSON.stringify(proven?.proof));
+    assert.match(proven?.proof?.output ?? '',/add\(-1, 1\) should be 0/);
+    assert.equal(downgraded?.severity,'warning'); assert.equal(downgraded?.proof?.reason,'repro_passed',JSON.stringify(downgraded?.proof));
+    assert.match(result.repair_prompt ?? '',/tests\/repro_negative\.test\.cjs/);
+    // The repro file lived only in the container's scratch workspace.
+    assert.equal(execFileSync('git',['-C',repo,'status','--porcelain','--untracked-files=all']).toString().trim(),'M src/add.cjs');
+    assert.doesNotMatch(result.candidate.patch ?? '',/repro_negative/);
+    assert.ok(!existsSync(path.join(result.candidate.path,'tests','repro_negative.test.cjs')));
+  } finally { await rm(root,{ recursive: true,force: true }); }
 });
