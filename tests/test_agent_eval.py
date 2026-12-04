@@ -1933,6 +1933,31 @@ def test_informational_attempt_metrics_from_per_attempt_gates():
     assert "repair_success_rate" not in agent_eval.CONTRACT_METRICS
 
 
+def test_a_first_attempt_that_changed_no_files_has_no_gate_verdict():
+    ok = {"verification": "passed", "grader": "passed"}
+    bad = {"verification": "failed", "grader": "not_run"}
+    unchanged = {"verification": "skipped_no_changes", "grader": "skipped_no_changes"}
+    summary = agent_eval.aggregate(
+        [
+            _record(attempts=[ok]),
+            _record(passed=False, attempts=[bad]),
+            _record(attempts=[unchanged]),
+            _record(attempts=[bad, unchanged]),
+        ]
+    )
+
+    # The unchanged first attempt never reached the gate; the reverted repair did.
+    assert summary["first_attempt_pass_rate"] == pytest.approx(1 / 3)
+    assert summary["repair_success_rate"] == 0.0
+
+
+def test_first_attempt_pass_rate_is_unknown_when_no_run_reached_the_gate():
+    unchanged = {"verification": "skipped_no_changes", "grader": "skipped_no_changes"}
+    summary = agent_eval.aggregate([_record(attempts=[unchanged])])
+
+    assert summary["first_attempt_pass_rate"] is None
+
+
 def test_repair_success_rate_is_skipped_without_a_repair():
     ok = {"verification": "passed", "grader": "passed"}
     summary = agent_eval.aggregate([_record(attempts=[ok])])

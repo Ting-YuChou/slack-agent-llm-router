@@ -77,6 +77,8 @@ GRADER_VERDICTS = ("passed", "needs_changes", "failed")
 ORACLE_VERDICTS = ("passed", "failed")
 # Grader states meaning the grader ran, or was due to run, on a candidate.
 GRADER_EXPECTED = ("passed", "needs_changes", "unknown")
+# The runtime's gate status for an attempt that changed no files: the gate never ran.
+NO_CHANGES_STATUS = "skipped_no_changes"
 ERROR_MESSAGE_LIMIT = 500
 NO_ERROR_CODE = "no_error_code"
 _CREDENTIAL_NAME = (
@@ -399,14 +401,20 @@ def _gates_passed(attempt):
 def _attempt_metrics(records):
     """First-attempt pass rate (contract) and repair success rate (informational)."""
     histories = [record["attempts"] for record in records if record.get("attempts")]
-    if not histories:
+    # A first attempt that changed no files ended its run before the gate: no verdict.
+    judged = [
+        attempts
+        for attempts in histories
+        if attempts[0]["verification"] != NO_CHANGES_STATUS
+    ]
+    if not judged:
         # A contract metric: present but unknown, so the contract fails closed.
         return {"first_attempt_pass_rate": None}
     metrics = {
         "first_attempt_pass_rate": sum(
-            1 for attempts in histories if _gates_passed(attempts[0])
+            1 for attempts in judged if _gates_passed(attempts[0])
         )
-        / len(histories)
+        / len(judged)
     }
     repaired = [
         attempts
