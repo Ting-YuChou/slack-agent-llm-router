@@ -41,6 +41,8 @@
     "typescript-eslint": "8.71.0"
   },
   "overrides": {
-    "undici": "$undici"
+    "cross-spawn": "7.1.2",
+    "undici": "$undici",
+    "ws": "8.23.1"
   }
 }

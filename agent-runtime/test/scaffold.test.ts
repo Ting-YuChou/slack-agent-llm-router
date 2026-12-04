@@ -21,7 +21,23 @@ test("runtime pins the Pi 1.0.1 package set", () => {
   assert.equal(packageJson.dependencies.undici, "8.12.3");
   // pi-coding-agent pins its own undici; the override keeps that copy on the patched direct pin.
   assert.equal(packageJson.overrides.undici, "$undici");
+  // pi-coding-agent and pi-mcp pin cross-spawn 7.0.6 (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh) and the
+  // model SDKs resolve ws below 8.23.0 (GHSA-37g9-w4hg-h9qr); the overrides lift every copy to a patched release.
+  assert.equal(packageJson.overrides["cross-spawn"], "7.1.2");
+  assert.equal(packageJson.overrides.ws, "8.23.1");
   assert.equal(packageJson.scripts["patch-vendored-deps"], undefined);
+});
+
+test("lockfile resolves every cross-spawn and ws copy to its patched override", () => {
+  const lockPath = fileURLToPath(new URL("../../package-lock.json", import.meta.url));
+  const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages: Record<string, { version?: string }> };
+  const versions = (name: string) =>
+    Object.entries(lock.packages)
+      .filter(([location]) => location === `node_modules/${name}` || location.endsWith(`/node_modules/${name}`))
+      .map(([location, entry]) => `${location}@${entry.version}`);
+
+  assert.deepEqual(versions("cross-spawn"), ["node_modules/cross-spawn@7.1.2"]);
+  assert.deepEqual(versions("ws"), ["node_modules/ws@8.23.1"]);
 });
 
 test("runtime ships explicit policy extension, plugin and skill locks, and container image", () => {
