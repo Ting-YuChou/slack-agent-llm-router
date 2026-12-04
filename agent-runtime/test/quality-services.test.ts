@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, mkdirSync, readdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +10,7 @@ import { BudgetLedger } from "../src/budget-ledger.js";
 import { ControlStore } from "../src/ci-control.js";
 import type { GraderProcessFactory } from "../src/grader.js";
 import type { InvestigationProcessFactory } from "../src/agent-execution-runner.js";
+import type { ReproRun } from "../src/finding-proof.js";
 import type { PublicRunEvent } from "../src/pi-rpc.js";
 import type { VerificationProfile } from "../src/verification.js";
 import { createQualityServices } from "../src/workflow-runtime.js";
@@ -377,4 +378,56 @@ test("parallel samples fall back to one grader at a time when the budget has roo
   await grading.until(() => grading.open.length === 3);
   grading.open[2]!.pass();
   assert.equal((await result).action, "pass");
+});
+
+// --- grader repros ----------------------------------------------------------------------------------
+
+const REPRO_FILE = "test/repro_a.test.js";
+/** A grader that reports one error finding on src/a.js, with a repro test file the snapshot does not have. */
+const reproGrader: GraderProcessFactory = (_options, onEvent, onRecord) => ({
+  prompt: (_id, prompt) => {
+    const hash = /"candidate_hash":"([^"]+)"/.exec(prompt)?.[1];
+    play([...submit("submit_grade", { status: "needs_changes", candidate_hash: hash, criteria: [{ id: "correct", passed: true, evidence: "src/a.js:1 exports 2" }],
+      findings: [{ path: "src/a.js", line: 1, severity: "error", reason: "a must stay 1 for old callers",
+        repro: { argv: ["node", "--test", REPRO_FILE], file: { path: REPRO_FILE, content: "import { a } from '../src/a.js';\nif (a !== 1) throw new Error('a should stay 1');\n" }, expect: "a should stay 1" } }] }), settled], onEvent, onRecord);
+  },
+  close: async () => {},
+});
+
+test("a grader's repro runs in the sandbox only: its file never reaches the worktree, the snapshot or the delivered patch", async () => {
+  const { root, repo, baseline } = fixture();
+  const runs: Array<{ run: ReproRun; inSnapshot: boolean }> = [];
+  const { services: quality, records } = services(root, repo, {
+    createVerifier: () => ({
+      verify: async () => ({ status: "passed", checks: [] }), stop: async () => {},
+      repro: async (candidate, run) => {
+        runs.push({ run, inSnapshot: existsSync(path.join(candidate.path, run.file!.path)) });
+        return { exit_code: 1, timed_out: false, duration_ms: 5, output: "Error: a should stay 1\n" };
+      },
+    }),
+    createGraderProcess: reproGrader,
+  });
+  quality.prepare?.("run-repro", "single");
+  const result = await quality.evaluate({ run_id: "run-repro", worktree: repo, baseline, requirement: "make a 2", attempt: 1, signal: new AbortController().signal, remainingMs: () => 600_000 });
+  assert.equal(result.action, "repair");
+  assert.equal(result.grade?.findings[0]?.proof?.outcome, "proven");
+  assert.deepEqual(runs.map(entry => [entry.run.file?.path, entry.inSnapshot]), [[REPRO_FILE, false]]);
+  assert.match(result.repair_prompt ?? "", /a should stay 1/);
+  assert.doesNotMatch(execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo, encoding: "utf8" }), /repro_a/);
+  assert.doesNotMatch(result.candidate.patch ?? "", /repro_a/);
+  assert.ok(!filesUnder(result.candidate.path).some(file => file.includes("repro_a")));
+  const grade = records.find(entry => entry.kind === "grade");
+  assert.equal((grade?.payload.proof as { proven: number } | undefined)?.proven, 1);
+});
+
+test("with a verifier that cannot run repros, an error finding is unproven and does not block", async () => {
+  const { root, repo, baseline } = fixture();
+  const { services: quality } = services(root, repo, {
+    createVerifier: () => ({ verify: async () => ({ status: "passed", checks: [] }), stop: async () => {} }),
+    createGraderProcess: reproGrader,
+  });
+  quality.prepare?.("run-no-repro", "single");
+  const result = await quality.evaluate({ run_id: "run-no-repro", worktree: repo, baseline, requirement: "make a 2", attempt: 1, signal: new AbortController().signal });
+  assert.equal(result.action, "pass");
+  assert.equal(result.grade?.findings[0]?.proof?.reason, "repro_error");
 });

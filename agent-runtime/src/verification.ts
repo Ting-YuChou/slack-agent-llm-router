@@ -6,11 +6,12 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { validateWorkspacePath } from "./policy.js";
 import { redact } from "./telemetry.js";
-import { parseRunnerRecords, MAX_LOG_BYTES, type RunnerSpec } from "./verification-runner.js";
+import { parseRunnerRecords, MAX_LOG_BYTES, type RunnerFile, type RunnerSpec } from "./verification-runner.js";
 import { excerpt, MAX_REPORT_BYTES, parseDiagnostics, parseJUnit, type CheckFailure } from "./check-report.js";
 import { dockerUnavailable, HarnessError } from "./error-taxonomy.js";
 import type { FixerSpec } from "./fixers.js";
 import type { Candidate, CheckStatus, GraderSampling, VerificationCheck, VerificationResult } from "./quality-gate.js";
+import type { ReproOutcome, ReproRun } from "./finding-proof.js";
 import { RESOURCE_LIMIT_FLAGS } from "./container-flags.js";
 import { hardenedGitEnv } from "./worktree-manager.js";
 import { readBlobs } from "./git-blobs.js";
@@ -269,10 +270,23 @@ export class DockerVerifier {
     }
     return results;
   }
+  /**
+   * A grader's repro: one command in the layout baseline mode verifies, the candidate's code with the baseline's
+   * trusted test and config paths, so candidate edits to test set-up cannot hide the failure. Its file is written
+   * only into the container's scratch workspace, never into the snapshot or the worktree. `output` is the whole log.
+   */
+  async repro(candidate: Candidate, run: ReproRun, signal: AbortSignal): Promise<ReproOutcome> {
+    const name = `repro-${run.id}`;
+    const out = path.join(path.dirname(candidate.path), "out", checkFileName(name)); await mkdir(out, { recursive: true, mode: 0o700 });
+    const check: VerificationCheckSpec = { name, argv: run.argv, cwd: run.cwd, timeoutMs: run.timeoutMs, kind: "test" };
+    const [result] = await this.scheduler.run(() => this.runModeContainer(candidate, "baseline", [check], out, signal, run.file ? [run.file] : []), signal);
+    return { exit_code: result?.exit_code ?? null, timed_out: result?.timed_out === true, duration_ms: result?.duration_ms ?? 0,
+      output: (await readLog(out, name)) ?? "", ...(result?.cause ? { cause: result.cause } : {}) };
+  }
   /** One container runs the whole mode; each check gets a fresh workspace, HOME, Redis and its own timeout inside it. */
-  private async runModeContainer(candidate: Candidate, mode: Mode, checks: VerificationCheckSpec[], out: string, signal: AbortSignal): Promise<VerificationCheck[]> {
+  private async runModeContainer(candidate: Candidate, mode: Mode, checks: VerificationCheckSpec[], out: string, signal: AbortSignal, files: RunnerFile[] = []): Promise<VerificationCheck[]> {
     const container = "pi-verify-" + randomUUID();
-    const spec: RunnerSpec = { runner: "mode", mode, baselinePaths: this.profile.baselinePaths, checks: checks.map(check => ({ name: check.name, file: checkFileName(check.name), argv: checkArgv(check), cwd: check.cwd, timeoutMs: check.timeoutMs })) };
+    const spec: RunnerSpec = { runner: "mode", mode, baselinePaths: this.profile.baselinePaths, checks: checks.map(check => ({ name: check.name, file: checkFileName(check.name), argv: checkArgv(check), cwd: check.cwd, timeoutMs: check.timeoutMs })), ...(files.length ? { files } : {}) };
     const args = ["run", "--rm", "--name", container, ...this.isolationArgs(candidate, out), this.profile.image, "node", "/opt/pi/dist/src/verification-entry.js", JSON.stringify(spec)];
     // Each check's own timeout plus workspace copy and Redis start-up.
     const timeoutMs = checks.reduce((total, check) => total + check.timeoutMs + 15_000, 30_000);

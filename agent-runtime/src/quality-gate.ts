@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { ScopeViolationError } from "./candidate-scope.js";
 import { formatCheckFeedback, type CheckFailure } from "./check-report.js";
 import { HarnessError, type CauseCode } from "./error-taxonomy.js";
+import { FindingProver, findingFeedback, isProven, MAX_REPROS, reproProblem, type FindingProof, type ProofSummary, type Repro, type ReproOutcome, type ReproRun } from "./finding-proof.js";
 import { promptTelemetry, renderPrompt } from "./prompts.js";
 
 export type CheckStatus = "passed" | "failed" | "unknown";
@@ -26,13 +27,27 @@ export interface GraderSampling { samples: 1 | 3; aggregate: GraderAggregate;
   /** Run the samples that are needed whatever the others say at the same time instead of one after another. */
   parallel?: boolean }
 export const DEFAULT_GRADER_SAMPLING: GraderSampling = { samples: 1, aggregate: "unanimous" };
-/** One sample's own verdict; `cause_code` says why an unknown sample gave none. */
-export interface SampleVerdict { status: Grade["status"]; grader_attempts: number; cause_code?: CauseCode }
+/**
+ * One sample's own verdict; `cause_code` says why an unknown sample gave none. `submitted_status` is the grader's
+ * verdict when proof changed it; `proven` and `downgraded` count its error findings by what their repros showed.
+ */
+export interface SampleVerdict { status: Grade["status"]; grader_attempts: number; cause_code?: CauseCode; submitted_status?: Grade["status"]; proven?: number; downgraded?: number }
+export interface Finding {
+  path: string; line: number; severity: "error" | "warning"; reason: string;
+  /** What an error finding needs to block once the gate can run repros. */
+  repro?: Repro;
+  /** Harness-owned: what running the repro showed. A downgraded finding is a warning whose proof says why. */
+  proof?: FindingProof;
+}
 export interface Grade {
   status: "passed" | "needs_changes" | "unknown";
   candidate_hash: string;
   criteria: Array<{ id: string; passed: boolean; evidence?: string }>;
-  findings: Array<{ path: string; line: number; severity: "error" | "warning"; reason: string }>;
+  findings: Finding[];
+  /** Harness-owned: the grader's own verdict when proof changed it (a needs_changes whose blocking findings were all unproven). */
+  submitted_status?: Grade["status"];
+  /** Harness-owned: proof counts over every sample, present whenever the gate ran repros for this candidate. */
+  proof?: ProofSummary;
   /** Set on a harness-made unknown: why no valid verdict exists. Never part of a grader's own submission. */
   cause?: { code: CauseCode; message: string };
   /** Grader executions spent on this candidate, retries included. */
@@ -46,9 +61,14 @@ export interface Grade {
 export interface Candidate { sourceHash?: string; testedBaseline?: string; hash: string; path: string; patch?: string; artifact?: string;
   /** What the profile's fixers changed before this snapshot, and why they gave up if they did. */
   fixes?: FixResult[]; fixer_cause?: string }
-export interface GateInput { run_id: string; worktree: string; baseline: string; requirement: string; attempt: number; signal: AbortSignal }
-/** Whole milliseconds each gate stage took. A stage the gate never reached is absent; one grader sample includes its retry. */
-export interface GateTiming { snapshot_ms: number; verify_ms?: number; grade_ms?: number; grade_samples_ms?: number[] }
+export interface GateInput { run_id: string; worktree: string; baseline: string; requirement: string; attempt: number; signal: AbortSignal;
+  /** The run's active time left; grader repros never start unless they can finish within it. */
+  remainingMs?(): number }
+/**
+ * Whole milliseconds each gate stage took. A stage the gate never reached is absent; one grader sample includes its
+ * retry and the repros run for it, and `repro_ms` is the repro time alone, present once a repro ran.
+ */
+export interface GateTiming { snapshot_ms: number; verify_ms?: number; grade_ms?: number; grade_samples_ms?: number[]; repro_ms?: number }
 export interface GateResult { action: "pass" | "repair" | "fail"; candidate: Candidate; verification: VerificationResult; grade?: Grade; repair_prompt?: string; failure?: { code: "scope_violation"; files: string[] } | { code: "verification_failed"; cause_code?: CauseCode };
   timing?: GateTiming }
 export interface QualityGateOptions {
@@ -60,6 +80,11 @@ export interface QualityGateOptions {
   grade(candidate: Candidate, verification: VerificationResult, input: GateInput): Promise<unknown>;
   /** How many of `wanted` grader samples the run's budget has room for at once; all of them when absent. */
   concurrentSamples?(wanted: number, input: GateInput): number;
+  /**
+   * Runs one grader repro against the candidate in the verification sandbox. With it an error finding blocks only when
+   * its repro fails as the grader said it would; without it (no sandbox, as in calibration) findings stand as submitted.
+   */
+  runRepro?(candidate: Candidate, repro: ReproRun, input: GateInput): Promise<ReproOutcome>;
   record?(kind: string, payload: unknown, input: GateInput): Promise<void>;
 }
 /** Verification as models may see it: host artifact paths stay on the host. */
@@ -72,6 +97,11 @@ export function validateGrade(value: unknown, hash: string, rubric: string[]): G
   if (new Set(g.criteria.map(c => c.id)).size !== rubric.length || !rubric.every(id => g.criteria.some(c => c.id === id && typeof c.passed === "boolean"))) throw new Error("Missing grader criteria");
   if (g.findings.some(f => !f || typeof f.path !== "string" || f.path.startsWith("/") || f.path.split(/[\\/]/).includes("..") || !Number.isInteger(f.line) || f.line < 1 || !["error", "warning"].includes(f.severity) || typeof f.reason !== "string" || f.reason.length > 4000)) throw new Error("Invalid grader finding");
   if (g.criteria.some(c => c.evidence !== undefined && (typeof c.evidence !== "string" || c.evidence.length > 4000))) throw new Error("Invalid grader evidence");
+  for (const finding of g.findings) {
+    const problem = finding.repro === undefined ? undefined : reproProblem(finding.repro);
+    if (problem) throw new Error(`Invalid grader repro at ${finding.path}:${finding.line}: ${problem}`);
+  }
+  if (g.findings.filter(f => f.repro !== undefined).length > MAX_REPROS) throw new Error(`Invalid grader repro: at most ${MAX_REPROS} findings may carry a repro`);
   if (g.status === "passed" && (g.criteria.some(c => !c.passed || !c.evidence?.trim()) || g.findings.some(f => f.severity === "error"))) throw new Error("Inconsistent grader verdict");
   return g;
 }
@@ -109,6 +139,21 @@ export function decideSamples(statuses: Array<Grade["status"]>, sampling: Grader
   if (passed > rejected + remaining) return "passed";
   if (rejected > passed + remaining) return "needs_changes";
   return remaining > 0 ? undefined : "unknown";
+}
+
+/**
+ * decideSamples over each sample's verdict after proof, except that a finding the harness reproduced decides at once
+ * under either aggregate: a demonstrated failure is not outvoted.
+ */
+function decideProven(grades: Grade[], sampling: GraderSampling): Grade["status"] | undefined {
+  return grades.some(grade => grade.findings.some(isProven)) ? "needs_changes" : decideSamples(grades.map(grade => grade.status), sampling);
+}
+
+/** What a sample verdict records about proof: the grader's own status when proof changed it, and its proof counts. */
+function proofVerdict(grade: Grade): Partial<SampleVerdict> {
+  const proven = grade.findings.filter(finding => finding.proof?.outcome === "proven").length;
+  const downgraded = grade.findings.filter(finding => finding.proof?.outcome === "downgraded").length;
+  return { ...(grade.submitted_status ? { submitted_status: grade.submitted_status } : {}), ...(proven ? { proven } : {}), ...(downgraded ? { downgraded } : {}) };
 }
 
 function isBudgetExhausted(error: unknown): boolean {
@@ -151,26 +196,36 @@ export class QualityGate {
       repair_prompt: renderPrompt("scope-repair", { requirement: input.requirement, files: JSON.stringify(listed) }),
     };
   }
-  /** Samples independent graders until the profile's aggregate is decided; the verdict carries the deciding sample's criteria and findings. */
-  private async gradeSamples(candidate: Candidate, verification: VerificationResult, input: GateInput, sampleMs: number[]): Promise<Grade> {
+  /**
+   * Samples independent graders until the profile's aggregate is decided; the verdict carries the deciding sample's
+   * criteria and findings. Each sample's error findings are proven or downgraded before it votes.
+   */
+  private async gradeSamples(candidate: Candidate, verification: VerificationResult, input: GateInput, sampleMs: number[], prover?: FindingProver): Promise<Grade> {
     const sampling = this.options.profile.grader ?? DEFAULT_GRADER_SAMPLING;
     const grades: Grade[] = [];
     let status: Grade["status"] | undefined;
-    while ((status = decideSamples(grades.map(grade => grade.status), sampling)) === undefined) {
+    while ((status = decideProven(grades, sampling)) === undefined) {
       input.signal.throwIfAborted();
       const size = sampling.parallel ? this.batchSize(grades, sampling, input) : 1;
-      if (size > 1) { await this.gradeBatch(candidate, verification, input, sampling, grades, sampleMs, size); continue; }
+      if (size > 1) { await this.gradeBatch(candidate, verification, input, sampling, grades, sampleMs, size, prover); continue; }
       const started = this.now();
-      grades.push(await this.gradeWithRetry(candidate, verification, input));
+      grades.push(await this.gradeSample(candidate, verification, input, prover));
       sampleMs.push(this.since(started));
     }
-    // An unknown outcome takes the first sample that gave no verdict, and so its cause.
-    const deciding = grades.find(grade => grade.status === status) ?? syntheticUnknown(this.options.profile.rubric, candidate.hash, { code: "insufficient_evidence", message: "Grader samples reached no verdict" });
+    // A proven finding's sample decides first; an unknown outcome takes the first sample that gave no verdict, and so its cause.
+    const deciding = grades.find(grade => grade.findings.some(isProven)) ?? grades.find(grade => grade.status === status)
+      ?? syntheticUnknown(this.options.profile.rubric, candidate.hash, { code: "insufficient_evidence", message: "Grader samples reached no verdict" });
     return {
       ...deciding, grader_attempts: grades.reduce((total, grade) => total + (grade.grader_attempts ?? 1), 0),
       samples: sampling.samples, aggregate: sampling.aggregate,
-      sample_verdicts: grades.map(grade => ({ status: grade.status, grader_attempts: grade.grader_attempts ?? 1, ...(grade.cause ? { cause_code: grade.cause.code } : {}) })),
+      sample_verdicts: grades.map(grade => ({ status: grade.status, grader_attempts: grade.grader_attempts ?? 1, ...(grade.cause ? { cause_code: grade.cause.code } : {}), ...proofVerdict(grade) })),
+      ...(prover ? { proof: { ...prover.summary, reasons: { ...prover.summary.reasons } } } : {}),
     };
+  }
+  /** One grader sample, its repros run when the gate can run them. */
+  private async gradeSample(candidate: Candidate, verification: VerificationResult, input: GateInput, prover: FindingProver | undefined, retry?: (error: unknown) => boolean): Promise<Grade> {
+    const grade = await this.gradeWithRetry(candidate, verification, input, retry);
+    return prover ? prover.prove(grade, input.signal) : grade;
   }
   /** The samples to start together now, held to what the run's budget has room for. */
   private batchSize(grades: Grade[], sampling: GraderSampling, input: GateInput): number {
@@ -185,20 +240,20 @@ export class QualityGate {
    * Grades `size` samples at once and appends them in sample order. Every sample is awaited, even once the others
    * have decided the outcome: a request abandoned in flight would keep its whole budget reservation.
    */
-  private async gradeBatch(candidate: Candidate, verification: VerificationResult, input: GateInput, sampling: GraderSampling, grades: Grade[], sampleMs: number[], size: number): Promise<void> {
-    const before = grades.map(grade => grade.status);
+  private async gradeBatch(candidate: Candidate, verification: VerificationResult, input: GateInput, sampling: GraderSampling, grades: Grade[], sampleMs: number[], size: number, prover?: FindingProver): Promise<void> {
+    const before = [...grades];
     const batch: Array<Grade | undefined> = new Array<Grade | undefined>(size).fill(undefined);
     const times = new Array<number>(size).fill(0);
-    const without = (skip: number) => [...before, ...batch.flatMap((grade, index) => grade && index !== skip ? [grade.status] : [])];
+    const without = (skip: number) => [...before, ...batch.flatMap((grade, index) => grade && index !== skip ? [grade] : [])];
     // Only an abort or an exhausted budget escapes a sample, and either ends the grading: stop the others and wait for them.
     const stop = new AbortController();
     const sample: GateInput = { ...input, signal: AbortSignal.any([input.signal, stop.signal]) };
     let fatal: { error: unknown } | undefined;
     // A failed sample earns a fresh grader only while the outcome is open, and not after a budget refusal: its sibling still holds its reservation.
-    const retry = (error: unknown) => decideSamples(without(-1), sampling) === undefined && !isBudgetRefusal(error);
+    const retry = (error: unknown) => decideProven(without(-1), sampling) === undefined && !isBudgetRefusal(error);
     await Promise.all(batch.map(async (_, index) => {
       const started = this.now();
-      try { batch[index] = await this.gradeWithRetry(candidate, verification, sample, retry); }
+      try { batch[index] = await this.gradeSample(candidate, verification, sample, prover, retry); }
       catch (error) { fatal ??= { error }; stop.abort(error); }
       times[index] = this.since(started);
     }));
@@ -206,10 +261,10 @@ export class QualityGate {
     for (const [index, grade] of (batch as Grade[]).entries()) {
       // Alone, the sample has the budget and the container it may have lacked. One attempt keeps the worst-case time within
       // the sequential one; it is a third execution for a sample that also retried inside the batch.
-      if (!contended(grade) || decideSamples(without(index), sampling) !== undefined) continue;
+      if (!contended(grade) || decideProven(without(index), sampling) !== undefined) continue;
       input.signal.throwIfAborted();
       const started = this.now();
-      const again = await this.gradeWithRetry(candidate, verification, input, () => false);
+      const again = await this.gradeSample(candidate, verification, input, prover, () => false);
       batch[index] = { ...again, grader_attempts: (grade.grader_attempts ?? 1) + (again.grader_attempts ?? 1) };
       times[index] = (times[index] ?? 0) + this.since(started);
     }
@@ -221,9 +276,11 @@ export class QualityGate {
     for (let attempt = 1; ; attempt++) {
       try {
         const grade = { ...validateGrade(await this.options.grade(candidate, verification, input), candidate.hash, rubric), grader_attempts: attempt };
-        // `cause` is harness-owned; never let a submission supply one.
+        // `cause`, proofs and what proof made of the verdict are harness-owned; never let a submission supply them.
         if (grade.status === "unknown") grade.cause = { code: "insufficient_evidence", message: "Grader judged the evidence insufficient for a verdict" };
         else delete grade.cause;
+        delete grade.submitted_status; delete grade.proof;
+        grade.findings = grade.findings.map(({ proof: _proof, ...finding }) => finding);
         return grade;
       } catch (error) {
         if (input.signal.aborted || isBudgetExhausted(error)) throw error;
@@ -253,8 +310,12 @@ export class QualityGate {
     let grade: Grade | undefined;
     if (verification.status === "passed") {
       const sampleMs: number[] = []; started = this.now();
-      grade = await this.gradeSamples(candidate, verification, input, sampleMs);
+      const runRepro = this.options.runRepro?.bind(this.options);
+      const prover = runRepro && new FindingProver({ candidate, run: (snapshot, repro, signal) => runRepro(snapshot, repro, { ...input, signal }),
+        ...(input.remainingMs ? { remainingMs: input.remainingMs } : {}), now: () => this.now() });
+      grade = await this.gradeSamples(candidate, verification, input, sampleMs, prover);
       timing.grade_ms = this.since(started); timing.grade_samples_ms = sampleMs;
+      if (prover?.summary.repro_runs) timing.repro_ms = prover.summary.repro_ms;
       await this.options.record?.("grade", { ...grade, ...promptTelemetry("grader") }, input);
     }
     input.signal.throwIfAborted();
@@ -274,7 +335,7 @@ function verificationCause(verification: VerificationResult): CauseCode {
 
 /** Diagnostics go inside a block whose random boundary the candidate cannot predict or close early. */
 function repairPrompt(requirement: string, verification: VerificationResult, grade?: Grade): string {
-  const findings = grade ? [`Grader: ${grade.status}`, ...grade.criteria.filter(c => !c.passed).map(c => `- unmet: ${c.id}`), ...grade.findings.slice(0, 50).map(f => `- ${f.path}:${f.line} [${f.severity}] ${f.reason.slice(0, 500)}`)] : [];
+  const findings = grade ? [`Grader: ${grade.status}`, ...grade.criteria.filter(c => !c.passed).map(c => `- unmet: ${c.id}`), ...grade.findings.slice(0, 50).flatMap(findingFeedback)] : [];
   const body = [formatCheckFeedback(verification), ...findings].join("\n");
   let boundary: string;
   do boundary = `UNTRUSTED-${randomBytes(12).toString("hex")}`; while (body.includes(boundary));

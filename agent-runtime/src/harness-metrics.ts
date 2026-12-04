@@ -20,6 +20,8 @@ export interface HarnessMetrics {
   truncated_requests_by_role: Record<string, number>;
   /** Gate stage time summed over attempts. Each is present only when some attempt reached that stage. */
   snapshot_s?: number; verify_s?: number; grade_s?: number; assert_unchanged_s?: number;
+  /** Time grader repros ran in the sandbox (part of grade_s), summed; absent when none ran. */
+  repro_s?: number;
   /** Time spent in the writer's run_checks calls; absent when it made none. */
   writer_checks_s?: number;
 }
@@ -28,7 +30,7 @@ const ratio = (used: number, max: number | undefined) => max ? Math.round((used 
 const seconds = (ms: number) => Math.round(ms / 100) / 10;
 /** Stage times are fractions of a second, so they keep millisecond precision. */
 const stageSeconds = (ms: number) => Math.round(ms) / 1000;
-const STAGES = { snapshot_s: "snapshot_ms", verify_s: "verify_ms", grade_s: "grade_ms", assert_unchanged_s: "assert_unchanged_ms" } as const;
+const STAGES = { snapshot_s: "snapshot_ms", verify_s: "verify_ms", grade_s: "grade_ms", assert_unchanged_s: "assert_unchanged_ms", repro_s: "repro_ms" } as const;
 
 /** Derived from the run alone, so it can be recomputed from any persisted record. */
 export function computeHarnessMetrics(run: RunRecord, now = Date.now()): HarnessMetrics {
