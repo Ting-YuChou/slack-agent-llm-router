@@ -431,7 +431,7 @@ def test_demo_env_and_makefile_include_agent_setup():
     assert "demo-agent-install:" in makefile
     assert "npm --prefix agent-runtime ci --ignore-scripts" in makefile
     assert "demo-agent-images:" in makefile
-    assert "run lock-image -- slack-pi-agent:1.0.1" in makefile
+    assert "run lock-image -- slack-pi-agent:1.8.0" in makefile
     assert (
         "github/github-mcp-server@sha256:7aaeeec9ae4fe9a736d100c1ff0798f3c219b5009e05f5d3945fcacb13cc196b"
         in makefile

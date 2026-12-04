@@ -73,7 +73,7 @@ test("agent container is non-root, resource-limited, read-only, and internal-net
 
 test("selected Sol run starts Pi with Sol high while retaining the internal gateway", () => {
   const args = buildAgentDockerArgs({
-    name: "pi-sol", image: "pi-agent:1.0.1", network: "pi-model-only",
+    name: "pi-sol", image: "pi-agent:1.8.0", network: "pi-model-only",
     worktreePath: "/worktree", gitMetadataPath: "/repo/.git", sessionStatePath: "/state",
     gatewayUrl: "http://model-gateway:8080",
     modelRef: "openai/gpt-5.6-sol", reasoningEffort: "high",
@@ -85,7 +85,7 @@ test("selected Sol run starts Pi with Sol high while retaining the internal gate
 
 test("MCP is absent when off and explicitly loads only the trusted builtin path when enabled", () => {
   const base = {
-    name: "pi-mcp", image: "pi-agent:1.0.1", network: "pi-model-only",
+    name: "pi-mcp", image: "pi-agent:1.8.0", network: "pi-model-only",
     worktreePath: "/worktree", gitMetadataPath: "/repo/.git", sessionStatePath: "/state",
     gatewayUrl: "http://model-gateway:8080",
     modelRef: "openai/gpt-5.6-luna", extensionPaths: [], pluginPaths: [], skillPaths: [], toolNames: ["read"],
@@ -113,7 +113,7 @@ test("MCP is absent when off and explicitly loads only the trusted builtin path 
 
 test("run-time Jev exposes codemode with only a short-lived classifier gateway token", () => {
   const base = {
-    name: "pi-jev", image: "pi-agent:1.0.1", network: "pi-model-only",
+    name: "pi-jev", image: "pi-agent:1.8.0", network: "pi-model-only",
     worktreePath: "/worktree", gitMetadataPath: "/repo/.git", sessionStatePath: "/state",
     gatewayUrl: "http://model-gateway:8080",
     modelRef: "openai/gpt-5.6-luna", extensionPaths: [], pluginPaths: [], skillPaths: [], toolNames: ["read"],

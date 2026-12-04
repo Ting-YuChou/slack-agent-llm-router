@@ -9,20 +9,20 @@ test("agent runtime exposes an HTTP server module", () => {
   assert.equal(existsSync(modulePath), true);
 });
 
-test("runtime pins the Pi 1.0.1 package set", () => {
+test("runtime pins the Pi 1.8.0 package set", () => {
   const packagePath = fileURLToPath(new URL("../../package.json", import.meta.url));
   const packageJson = JSON.parse(readFileSync(packagePath, "utf8"));
 
-  assert.equal(packageJson.dependencies["@earendil-works/pi-agent-core"], "1.0.1");
-  assert.equal(packageJson.dependencies["@earendil-works/pi-ai"], "1.0.1");
-  assert.equal(packageJson.dependencies["@earendil-works/pi-coding-agent"], "1.0.1");
+  assert.equal(packageJson.dependencies["@earendil-works/pi-agent-core"], "1.8.0");
+  assert.equal(packageJson.dependencies["@earendil-works/pi-ai"], "1.8.0");
+  assert.equal(packageJson.dependencies["@earendil-works/pi-coding-agent"], "1.8.0");
   assert.equal(packageJson.dependencies["brace-expansion"], "5.0.12");
   assert.equal(packageJson.dependencies.typebox, "1.3.27");
-  assert.equal(packageJson.dependencies.undici, "8.12.3");
+  assert.equal(packageJson.dependencies.undici, "8.12.4");
   // pi-coding-agent pins its own undici; the override keeps that copy on the patched direct pin.
   assert.equal(packageJson.overrides.undici, "$undici");
-  // pi-coding-agent and pi-mcp pin cross-spawn 7.0.6 (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh) and the
-  // model SDKs resolve ws below 8.23.0 (GHSA-37g9-w4hg-h9qr); the overrides lift every copy to a patched release.
+  // Floors for GHSA-ghv9-86vm-4v8m and GHSA-m6qr-m48x-3xhh (cross-spawn below 7.1.0, which Pi pinned before 1.8.0)
+  // and GHSA-37g9-w4hg-h9qr (ws below 8.23.0, reached through the model SDKs): every copy stays on a patched release.
   assert.equal(packageJson.overrides["cross-spawn"], "7.1.2");
   assert.equal(packageJson.overrides.ws, "8.23.1");
   assert.equal(packageJson.scripts["patch-vendored-deps"], undefined);

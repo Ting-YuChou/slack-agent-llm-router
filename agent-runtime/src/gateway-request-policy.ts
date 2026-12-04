@@ -3,7 +3,7 @@ import type { AgentModelSpec } from "./agent-model.js";
 export type RequestPolicyResult = { ok: true; body: Record<string, unknown> } | { ok: false; field: string };
 
 /**
- * Top-level fields Pi 1.0.1 sends per API (pi-ai buildParams), plus inert sampling knobs.
+ * Top-level fields Pi 1.8.0 sends per API (pi-ai buildParams), plus inert sampling knobs.
  * Anything else — hosted tools, server-side state, background jobs — could reach the network
  * from the provider's side, bypassing the container's internal-only network, so it is refused.
  */

@@ -6,7 +6,7 @@ A Slack bot that routes chat across multiple LLMs and runs sandboxed coding agen
 
 ### Coding agent
 
-- Start a task from Slack with `/llm agent <task>`, the "Run Pi Agent" message shortcut, or a reply in the agent's thread; each thread is one stateful Pi 1.0.1 session
+- Start a task from Slack with `/llm agent <task>`, the "Run Pi Agent" message shortcut, or a reply in the agent's thread; each thread is one stateful Pi 1.8.0 session
 - Runs every task in its own git worktree and a container with a read-only root filesystem, no capabilities and no internet; model and MCP calls go through gateways that hold the real credentials and enforce per-run budgets
 - Checks each change with the profile's checks against both the candidate and the trusted baseline tests, then an AI grader that must cite file and line evidence; failures go back to the writer for up to two repairs
 - Commits only after you approve the exact diff in Slack, and never pushes: you get a `git cherry-pick` command, and a failed run keeps its patch so you can download it or resume from it
@@ -378,7 +378,7 @@ want those optional Agent providers. The full demo profile enables Jev routing
 with `PI_AGENT_JEV_MODE=on`; use `shadow` when you want to collect decisions
 without changing the selected model.
 The OpenRouter key stays in the host Agent Runtime and is removed from the
-Slack worker environment. Pi 1.0.1 can also use Jev during a run for typed
+Slack worker environment. Pi 1.8.0 can also use Jev during a run for typed
 classification through its built-in `codemode` classifier API. Enable that
 separately with:
 
