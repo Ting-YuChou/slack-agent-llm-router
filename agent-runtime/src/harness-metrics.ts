@@ -1,4 +1,5 @@
 import type { RunRecord } from "./orchestrator.js";
+import { NO_CHANGES_STATUS } from "./quality-gate.js";
 
 /** Per-run signals for tuning the harness itself: limits, the repair loop, friction, cost. */
 export interface HarnessMetrics {
@@ -33,9 +34,10 @@ const STAGES = { snapshot_s: "snapshot_ms", verify_s: "verify_ms", grade_s: "gra
 /** Derived from the run alone, so it can be recomputed from any persisted record. */
 export function computeHarnessMetrics(run: RunRecord, now = Date.now()): HarnessMetrics {
   const attempts = run.attempts ?? [];
-  // Unverified runs have no gate to pass, so they have no attempt verdicts either.
-  const gated = attempts.length > 0 && run.verification_status !== "unverified";
   const first = attempts[0];
+  // Unverified runs have no gate to pass, so they have no attempt verdicts either; nor does a first attempt
+  // that changed no files, which ended the run before the gate.
+  const gated = attempts.length > 0 && run.verification_status !== "unverified" && first!.verification_status !== NO_CHANGES_STATUS;
   const firstStartupMs = (first?.startup ?? run.startup)?.dispatch_to_prompt_ms;
   const created = Date.parse(run.created_at);
   const stages: Partial<Record<keyof typeof STAGES, number>> = {};

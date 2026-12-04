@@ -3335,6 +3335,49 @@ def test_discussion_response_shows_no_verification_or_delivery():
     assert "*Delivery:*" not in response
 
 
+def test_agent_status_line_reports_a_run_without_changes_as_unverified():
+    line = _format_agent_status_line(
+        {
+            "run_id": "r1",
+            "status": "completed",
+            "verification_status": "skipped_no_changes",
+            "grader_status": "skipped_no_changes",
+        }
+    )
+    assert line == (
+        "ℹ️ Agent run `r1` *completed* — no files were changed, so nothing was verified"
+    )
+
+
+def test_implement_response_without_changes_says_nothing_was_changed_or_verified():
+    response = SlackMessageHandler._format_agent_response(
+        {
+            "run_id": "r1",
+            "status": "completed",
+            "answer": "The counter starts at 1, so the test expects 2.",
+            "task_mode": "implement",
+            "verification_status": "skipped_no_changes",
+            "grader_status": "skipped_no_changes",
+            "phase": "completed",
+            "changed_files": [],
+            "diff_stat": "",
+            "branch": "pi-agent/no-changes",
+        }
+    )
+    assert response.startswith(
+        "ℹ️ Agent run `r1` *completed* — no files were changed, so nothing was verified"
+    )
+    assert "The counter starts at 1, so the test expects 2." in response
+    assert (
+        "*Verification:* not run (no files changed) / "
+        "*Grader:* not run (no files changed) / *Phase:* completed"
+    ) in response
+    assert "✅" not in response
+    assert "passed" not in response
+    assert "Commit:" not in response
+    assert "Apply:" not in response
+
+
 def _section_texts(blocks):
     return [block["text"]["text"] for block in blocks if block["type"] == "section"]
 

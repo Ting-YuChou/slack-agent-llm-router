@@ -1775,6 +1775,23 @@ def test_grader_unknown_rate_counts_only_runs_where_the_grader_should_run():
     assert summary["grader_unknown_rate"] == 0.5
 
 
+def test_runs_that_changed_no_files_are_neither_graded_nor_due_a_grade():
+    summary = agent_eval.aggregate(
+        [
+            _record(
+                verification="skipped_no_changes",
+                grader="skipped_no_changes",
+                oracle="passed",
+            ),
+            _record(verification="passed", grader="passed"),
+            _record(verification="passed", grader="unknown"),
+        ]
+    )
+
+    assert summary["grader_unknown_rate"] == 0.5
+    assert summary["grader_oracle_agreement"] == 1.0
+
+
 def test_grader_unknown_rate_is_missing_without_any_graded_run():
     summary = agent_eval.aggregate(
         [_record(verification="not_applicable", grader="not_applicable")]

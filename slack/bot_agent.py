@@ -55,6 +55,10 @@ logger = logging.getLogger("slack.bot_real")
 POSTED_CI_JOBS_LIMIT = 1000
 AGENT_LOOKUP_ERROR_TTL_SECONDS = 10.0
 UNVERIFIED_LABEL = "⚠️ 未驗證（沒有 verification profile）"
+# The runtime's verification and grader status for an implement run that changed
+# no files: the quality gate never ran, so nothing was verified.
+NO_CHANGES_STATUS = "skipped_no_changes"
+NO_CHANGES_LABEL = "not run (no files changed)"
 AGENT_TASK_ECHO_LIMIT = 2500
 AGENT_SHORTCUT_NONCE_TTL_SECONDS = 300
 # How long an expired form is remembered, so its submission gets a notice.
@@ -200,6 +204,11 @@ def _format_agent_status_line(result: Dict[str, Any]) -> str:
     run_id = result.get("run_id")
     label = f"Agent run `{run_id}`" if run_id else "Agent run"
     if status == "completed":
+        if result.get("verification_status") == NO_CHANGES_STATUS:
+            return (
+                f"ℹ️ {label} *completed* — no files were changed, "
+                "so nothing was verified"
+            )
         return f"✅ {label} *completed*"
     error = result.get("error") if isinstance(result.get("error"), dict) else {}
     code = str(error.get("code") or "").strip()

@@ -728,6 +728,92 @@ test("quality gate holds the session busy until candidate verification and gradi
   assert.equal(orchestrator.getRun(run.run_id).verification_status, "passed");
 });
 
+const NO_DIFF = { files: [] as string[], bytes: 0, stat: "" };
+
+test("an implement run that changes no files ends with its answer, marked unverified, without the quality gate", async () => {
+  let evaluations = 0, released = 0, unchanged = 0;
+  const { orchestrator, process, calls } = fixture(undefined, {
+    evaluate: async () => { evaluations++; throw new Error("an unchanged worktree must not be verified"); },
+    assertUnchanged: async () => { unchanged++; }, execution: () => {},
+  });
+  (process as any).release = async () => { released++; };
+  calls.diff = NO_DIFF;
+  const created = await orchestrator.createSession({ team_id: "T", channel_id: "C", thread_ts: "no-changes", user_id: "U", prompt: "Why does the counter test fail?" });
+  process.emit({ type: "answer", text: "The counter starts at 1, so the test expects 2." }); process.emit(SETTLED);
+  await terminalRun(orchestrator, created.run_id);
+  const run = orchestrator.getRun(created.run_id);
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  assert.equal(run.answer, "The counter starts at 1, so the test expects 2.");
+  assert.equal(evaluations, 0); assert.equal(unchanged, 0); assert.equal(released, 1);
+  assert.equal(run.verification_status, "skipped_no_changes"); assert.equal(run.grader_status, "skipped_no_changes");
+  assert.deepEqual(run.attempts?.map(attempt => [attempt.verification_status, attempt.grader_status]), [["skipped_no_changes", "skipped_no_changes"]]);
+  assert.deepEqual(run.changed_files, []);
+  assert.equal(run.commit, undefined, "no commit is reported when nothing was committed");
+  assert.equal(run.cherry_pick, undefined);
+  assert.equal(run.execution_status, "succeeded"); assert.equal(run.phase, "completed");
+  assert.equal(run.harness_metrics?.first_attempt_pass, null, "an attempt the gate never judged has no verdict");
+  assert.equal(calls.rollback.length, 0);
+  const phases = orchestrator.listEvents(created.run_id).filter(event => event.type === "phase").map(event => event.phase);
+  assert.deepEqual(phases, ["finalizing"]);
+});
+
+test("an implement run with changes still goes through the quality gate", async () => {
+  let evaluations = 0;
+  const { orchestrator, process, calls } = fixture(undefined, {
+    evaluate: async () => { evaluations++; return { action: "pass", candidate: { hash: "h", path: "/s" }, verification: { status: "passed", checks: [] }, grade: { status: "passed", findings: [] } }; },
+    assertUnchanged: async () => {}, execution: () => {},
+  });
+  const created = await orchestrator.createSession({ team_id: "T", channel_id: "C", thread_ts: "with-changes", user_id: "U", prompt: "fix" });
+  process.emit(SETTLED); await terminalRun(orchestrator, created.run_id);
+  const run = orchestrator.getRun(created.run_id);
+  assert.equal(evaluations, 1); assert.equal(calls.commits, 1);
+  assert.equal(run.status, "completed"); assert.equal(run.verification_status, "passed"); assert.equal(run.grader_status, "passed");
+  assert.deepEqual(run.changed_files, ["src/a.ts"]); assert.equal(run.commit, "b".repeat(40));
+});
+
+test("a repair attempt that reverts to no changes ends with its answer, unverified, without a second gate", async () => {
+  let evaluations = 0;
+  const { orchestrator, process, calls } = fixture(undefined, {
+    evaluate: async () => {
+      evaluations++;
+      return { action: "repair", repair_prompt: "address the grader findings", candidate: { hash: "h1", path: "/s" }, verification: { status: "passed", checks: [] },
+        grade: { status: "needs_changes", findings: [{ path: "src/a.ts", line: 1, severity: "error", reason: "breaks the counter" }] } };
+    },
+    assertUnchanged: async () => {}, execution: () => {},
+  });
+  const created = await orchestrator.createSession({ team_id: "T", channel_id: "C", thread_ts: "repair-reverts", user_id: "U", prompt: "fix" });
+  process.emit(SETTLED); await waitFor(() => process.prompts.length, count => count > 1, () => "the repair was never prompted");
+  calls.diff = NO_DIFF;
+  process.emit({ type: "answer", text: "Reverted: the original code was already right." }); process.emit(SETTLED);
+  await terminalRun(orchestrator, created.run_id);
+  const run = orchestrator.getRun(created.run_id);
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  assert.equal(run.answer, "Reverted: the original code was already right.");
+  assert.equal(evaluations, 1);
+  assert.equal(run.verification_status, "skipped_no_changes"); assert.equal(run.grader_status, "skipped_no_changes");
+  assert.deepEqual(run.attempts?.map(attempt => [attempt.verification_status, attempt.grader_status]), [["passed", "needs_changes"], ["skipped_no_changes", "skipped_no_changes"]]);
+  assert.equal(run.grader_findings, undefined, "findings about a reverted candidate are not reported");
+  assert.equal(run.commit, undefined); assert.equal(calls.rollback.length, 0);
+  assert.equal(run.harness_metrics?.first_attempt_pass, false);
+  assert.equal(run.harness_metrics?.repair_success, false, "a repair that reverted produced no verified candidate");
+});
+
+test("a worktree that changes after a no-change writer is released is never delivered", async () => {
+  const { orchestrator, process, calls } = fixture(undefined, {
+    evaluate: async () => { throw new Error("an unchanged worktree must not be verified"); },
+    assertUnchanged: async () => {}, execution: () => {},
+  });
+  (process as any).release = async () => { calls.diff = { files: ["src/a.ts"], bytes: 10, stat: "1 file changed" }; };
+  calls.diff = NO_DIFF;
+  const created = await orchestrator.createSession({ team_id: "T", channel_id: "C", thread_ts: "late-change", user_id: "U", prompt: "explain" });
+  process.emit(SETTLED); await terminalRun(orchestrator, created.run_id);
+  const run = orchestrator.getRun(created.run_id);
+  assert.equal(run.status, "failed"); assert.equal(calls.commits, 0);
+  assert.equal(run.error?.cause_code, "candidate_changed");
+  assert.equal(run.verification_status, "unknown", "a failed run is not reported as having changed nothing");
+  assert.equal(calls.rollback.length, 1);
+});
+
 test("unconfirmed verifier/grader stop prevents rollback", async () => {
   let archived = false;
   const { orchestrator, process, calls } = fixture(undefined, {
@@ -797,6 +883,8 @@ test('discussion keeps usage/budget but skips quality/commit and follow-up imple
   assert.equal(run.publication_status,'not_applicable'); assert.equal(run.commit,undefined);
   assert.equal(evaluations,0); assert.equal(calls.commits,0); assert.equal(closed,1);
   assert.deepEqual(roles,['discussion','discussion']);
+  // The follow-up implement run changes a file; one that changes nothing ends unverified without the gate.
+  calls.diff = { files: ['src/a.ts'], bytes: 10, stat: '1 file changed' };
   const second = await orchestrator.createSession({ ...request, task_mode: undefined, prompt: 'implement fix' } as any);
   assert.equal(second.session_id,first.session_id); assert.equal(process.prompts[1].taskMode,'implement');
   process.emit(SETTLED); await terminalRun(orchestrator, second.run_id);
