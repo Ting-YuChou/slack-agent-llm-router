@@ -118,9 +118,9 @@ router:
     - gpt-5
     gpt5_default_bonus: 3
     enterprise_bonus_models:
-    - claude-sonnet-4-6
+    - claude-sonnet-5-5
     difficult_task_bonus_models:
-    - claude-sonnet-4-6
+    - claude-sonnet-5-5
     sonnet_enterprise_bonus: 12
     sonnet_difficult_task_bonus: 10
     difficult_task_token_threshold: 50000
@@ -161,25 +161,32 @@ router:
       - tool_use
       - web_search
       - vision
-    claude-sonnet-4-6:
+    claude-sonnet-5-5:
       provider: anthropic
       api_key_env: ANTHROPIC_API_KEY
       max_tokens: 1000000
       context_window: 1000000
       max_output_tokens: 128000
-      cost_per_token: 1.5e-05
+      cost_per_token: 1.0e-05
       # List prices, USD per 1M tokens (X8). Source:
       # https://platform.claude.com/docs/en/about-claude/pricing (Claude
-      # Sonnet 4.6), checked 2026-10-29.
+      # Sonnet 5.5), checked 2026-12-03.
       pricing:
-        input: 3.0
-        cached_input: 0.30
-        output: 15.0
-        cache_write_5m: 3.75
-        cache_write_1h: 6.0
+        input: 2.0
+        cached_input: 0.10
+        output: 10.0
+        cache_write_5m: 2.5
+        cache_write_1h: 4.0
       priority: 1
       allowed_tiers:
       - enterprise
+      # Claude Sonnet 5.5 rejects a non-default temperature and thinks before
+      # answering: chat runs at low effort, complex reasoning at medium with
+      # room for the thinking tokens.
+      supports_temperature: false
+      reasoning_effort: low
+      reasoning_effort_high: medium
+      reasoning_output_headroom_tokens: 4096
       capabilities:
       - reasoning
       - writing
@@ -244,9 +251,9 @@ router:
   routing_rules:
   - condition: user_tier == 'enterprise'
     models:
-    - claude-sonnet-4-6
+    - claude-sonnet-5-5
     - gpt-5
-    fallback: claude-sonnet-4-6
+    fallback: claude-sonnet-5-5
   - condition: query_type == 'code_generation'
     models:
     - gpt-5
@@ -254,13 +261,13 @@ router:
     fallback: gpt-5
   - condition: query_type == 'analysis' AND token_count > 50000
     models:
-    - claude-sonnet-4-6
+    - claude-sonnet-5-5
     - gpt-5
-    fallback: claude-sonnet-4-6
+    fallback: claude-sonnet-5-5
   - condition: query_type == 'web_research'
     models:
     - gpt-5
-    - claude-sonnet-4-6
+    - claude-sonnet-5-5
     fallback: gpt-5
 inference:
   vllm:
@@ -326,8 +333,8 @@ inference:
   fallback:
     chains:
       gpt-5:
-      - claude-sonnet-4-6
-      claude-sonnet-4-6:
+      - claude-sonnet-5-5
+      claude-sonnet-5-5:
       - gpt-5
   scheduler:
     enabled: true

@@ -16,7 +16,7 @@ A Slack bot that routes chat across multiple LLMs and runs sandboxed coding agen
 
 ### LLM router
 
-- Routes requests across `gpt-5`, `claude-sonnet-4-6`, and optional local `vLLM` models
+- Routes requests across `gpt-5`, `claude-sonnet-5-5`, and optional local `vLLM` models
 - Exposes a protected API for query routing and dashboard access
 - Supports Slack bot interactions through `app_mention`, slash commands, and active reply threads
 - Can enrich current-info answers with Tavily-backed `web_search` results and structured sources
@@ -28,7 +28,7 @@ A Slack bot that routes chat across multiple LLMs and runs sandboxed coding agen
 The default host-run config in [config/config.yaml](config/config.yaml) is tuned like this:
 
 - `gpt-5` is the default model
-- `claude-sonnet-4-6` gets extra weight for `enterprise` users and difficult `analysis` / `reasoning` requests
+- `claude-sonnet-5-5` gets extra weight for `enterprise` users and difficult `analysis` / `reasoning` requests
 - host-run fast-lane traffic targets the external `vLLM` model `qwen3.6-27b-fast`
 - simple general tasks, including free-tier traffic, can also select local `vLLM` models such as `qwen3.6-27b-fast` or `mistral-7b` through normal capability/scoring/rule routing
 - if a cloud model fails on the non-streaming API path, inference can fall back to a local model when one is configured

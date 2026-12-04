@@ -29,14 +29,14 @@ ALL_TIERS = ["free", "premium", "enterprise"]
 EXPECTED_ALLOWED_TIERS = {
     "config.yaml": {
         "gpt-5": ["premium", "enterprise"],
-        "claude-sonnet-4-6": ["enterprise"],
+        "claude-sonnet-5-5": ["enterprise"],
         "qwen3.6-27b-fast": ALL_TIERS,
         "mistral-7b": ALL_TIERS,
         "llama-3.1-70b": ALL_TIERS,
     },
     "config.compose.yaml": {
         "gpt-5": ALL_TIERS,
-        "claude-sonnet-4-6": ["enterprise"],
+        "claude-sonnet-5-5": ["enterprise"],
     },
     "config.demo.yaml": {
         "gpt-5": ALL_TIERS,
@@ -198,7 +198,7 @@ async def test_enterprise_prompt_that_fits_sonnet_is_not_rejected():
 
     decision = await router.route_query(_request("enterprise"))
 
-    assert decision.selected_model == "claude-sonnet-4-6"
+    assert decision.selected_model == "claude-sonnet-5-5"
 
 
 @pytest.mark.asyncio
@@ -344,7 +344,7 @@ async def test_routing_error_respects_policy_guardrails():
 
     decision = await router.route_query(_request("enterprise"))
 
-    assert decision.selected_model == "claude-sonnet-4-6"
+    assert decision.selected_model == "claude-sonnet-5-5"
     assert "routing error" in decision.routing_reason.lower()
     assert not _bypasses_guardrails(decision)
     assert decision.token_count == 321
@@ -413,7 +413,7 @@ async def test_malformed_guardrail_entries_are_dropped(metadata, policy):
 
     decision = await router.route_query(_request("enterprise", metadata=metadata))
 
-    assert decision.selected_model in {"claude-sonnet-4-6", "gpt-5"}
+    assert decision.selected_model in {"claude-sonnet-5-5", "gpt-5"}
     assert "routing error" not in decision.routing_reason.lower()
 
 
@@ -423,7 +423,7 @@ async def test_routing_error_last_resort_ignores_guardrails():
     # context window, so nothing else can raise.
     router = _with_policy(
         _router_from_checked_in_config("config.compose.yaml", token_count=321),
-        {"blocked_providers": ["openai"], "warn_models": ["claude-sonnet-4-6"]},
+        {"blocked_providers": ["openai"], "warn_models": ["claude-sonnet-5-5"]},
     )
 
     def broken_score(_model_name, _context):
@@ -433,7 +433,7 @@ async def test_routing_error_last_resort_ignores_guardrails():
 
     decision = await router.route_query(_request("enterprise"))
 
-    assert decision.selected_model in {"claude-sonnet-4-6", "gpt-5"}
+    assert decision.selected_model in {"claude-sonnet-5-5", "gpt-5"}
     assert "routing error" in decision.routing_reason.lower()
     assert "guardrails ignored" in decision.routing_reason.lower()
     assert decision.token_count == 321

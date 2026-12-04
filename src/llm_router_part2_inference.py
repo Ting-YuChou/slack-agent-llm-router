@@ -1045,6 +1045,30 @@ _HIGH_EFFORT_WHEN_COMPLEX_QUERY_TYPES = frozenset(
 # extra output tokens (headroom) so reasoning does not crowd out the answer.
 _LIGHT_REASONING_EFFORTS = frozenset({"none", "minimal", "low"})
 _DEFAULT_REASONING_OUTPUT_HEADROOM_TOKENS = 4096
+# Claude models that reject a non-default temperature, top_p or top_k.
+_ANTHROPIC_NO_SAMPLING_PREFIXES = (
+    "claude-sonnet-5",
+    "claude-opus-5",
+    "claude-haiku-5",
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-fable",
+    "claude-mythos",
+)
+# Effort levels the Messages API takes in output_config; others are not sent.
+_ANTHROPIC_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+# Models whose policy declines the API retries on another model in the same
+# call (fallbacks: "default"), instead of returning an empty refusal.
+_ANTHROPIC_SERVER_FALLBACK_MODELS = frozenset(
+    {
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+    }
+)
+_ANTHROPIC_SERVER_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
 def remember_routing_features(request: QueryRequest, routing_decision: Any) -> None:
@@ -1284,6 +1308,68 @@ class BaseInferenceProvider(ABC):
             marker in mime_type for marker in self.TEXT_MIME_MARKERS
         )
 
+    def _supports_temperature(self, model_name: str) -> bool:
+        """Some reasoning models only support their default sampling settings.
+
+        GPT-5 and the newer Claude models reject a non-default temperature.
+        """
+        configured = getattr(
+            self.model_configs.get(model_name), "supports_temperature", None
+        )
+        if configured is not None:
+            return bool(configured)
+        return not model_name.startswith(("gpt-5", *_ANTHROPIC_NO_SAMPLING_PREFIXES))
+
+    def _supports_reasoning_effort(self, model_name: str) -> bool:
+        """Whether the name rule gives the model a reasoning effort (gpt-5*)."""
+        return model_name.startswith("gpt-5")
+
+    def _reasoning_effort(
+        self, request: QueryRequest, model_name: str
+    ) -> Optional[str]:
+        """The reasoning effort for this request on this model, or None.
+
+        Queries routed as complex reasoning use the model's high effort, the
+        rest its default. GPT-5 defaults to minimal so short answers do not
+        spend the budget reasoning; config overrides either level per model.
+        """
+        model_config = self.model_configs.get(model_name)
+        name_rule = self._supports_reasoning_effort(model_name)
+        default_effort = getattr(model_config, "reasoning_effort", None) or (
+            "minimal" if name_rule else None
+        )
+        if not _routed_as_complex_reasoning(request):
+            return default_effort
+        high_effort = getattr(model_config, "reasoning_effort_high", None) or (
+            "high" if name_rule else None
+        )
+        return high_effort or default_effort
+
+    def _reasoning_output_budget(
+        self, answer_tokens: int, model_name: str, reasoning_effort: str
+    ) -> int:
+        """max_output_tokens for a reasoning call: the answer plus headroom.
+
+        Reasoning tokens count against max_output_tokens, so efforts above low
+        get the model's headroom on top of the caller's answer budget, capped
+        at the model's output limit when one is configured.
+        """
+        if reasoning_effort in _LIGHT_REASONING_EFFORTS:
+            return answer_tokens
+        model_config = self.model_configs.get(model_name)
+        headroom = getattr(model_config, "reasoning_output_headroom_tokens", None)
+        if headroom is None:
+            headroom = (
+                _DEFAULT_REASONING_OUTPUT_HEADROOM_TOKENS
+                if self._supports_reasoning_effort(model_name)
+                else 0
+            )
+        budget = answer_tokens + max(0, int(headroom))
+        output_limit = getattr(model_config, "max_output_tokens", None)
+        if isinstance(output_limit, int) and output_limit > 0:
+            budget = min(budget, max(output_limit, answer_tokens))
+        return budget
+
 
 class OpenAIProvider(BaseInferenceProvider):
     """OpenAI API provider implementation"""
@@ -1420,65 +1506,6 @@ class OpenAIProvider(BaseInferenceProvider):
 
         return request_kwargs
 
-    def _supports_temperature(self, model_name: str) -> bool:
-        """Some reasoning models only support their default sampling settings."""
-        configured = getattr(
-            self.model_configs.get(model_name), "supports_temperature", None
-        )
-        if configured is not None:
-            return bool(configured)
-        return not model_name.startswith("gpt-5")
-
-    def _supports_reasoning_effort(self, model_name: str) -> bool:
-        """Whether the name rule gives the model a reasoning effort (gpt-5*)."""
-        return model_name.startswith("gpt-5")
-
-    def _reasoning_effort(
-        self, request: QueryRequest, model_name: str
-    ) -> Optional[str]:
-        """The reasoning effort for this request on this model, or None.
-
-        Queries routed as complex reasoning use the model's high effort, the
-        rest its default. GPT-5 defaults to minimal so short answers do not
-        spend the budget reasoning; config overrides either level per model.
-        """
-        model_config = self.model_configs.get(model_name)
-        name_rule = self._supports_reasoning_effort(model_name)
-        default_effort = getattr(model_config, "reasoning_effort", None) or (
-            "minimal" if name_rule else None
-        )
-        if not _routed_as_complex_reasoning(request):
-            return default_effort
-        high_effort = getattr(model_config, "reasoning_effort_high", None) or (
-            "high" if name_rule else None
-        )
-        return high_effort or default_effort
-
-    def _reasoning_output_budget(
-        self, answer_tokens: int, model_name: str, reasoning_effort: str
-    ) -> int:
-        """max_output_tokens for a reasoning call: the answer plus headroom.
-
-        Reasoning tokens count against max_output_tokens, so efforts above low
-        get the model's headroom on top of the caller's answer budget, capped
-        at the model's output limit when one is configured.
-        """
-        if reasoning_effort in _LIGHT_REASONING_EFFORTS:
-            return answer_tokens
-        model_config = self.model_configs.get(model_name)
-        headroom = getattr(model_config, "reasoning_output_headroom_tokens", None)
-        if headroom is None:
-            headroom = (
-                _DEFAULT_REASONING_OUTPUT_HEADROOM_TOKENS
-                if self._supports_reasoning_effort(model_name)
-                else 0
-            )
-        budget = answer_tokens + max(0, int(headroom))
-        output_limit = getattr(model_config, "max_output_tokens", None)
-        if isinstance(output_limit, int) and output_limit > 0:
-            budget = min(budget, max(output_limit, answer_tokens))
-        return budget
-
     def _build_prompt_cache_key(self, request: QueryRequest) -> Optional[str]:
         """Build a stable, non-PII key that helps OpenAI route similar prompts."""
         config = self._prompt_cache_config()
@@ -1592,13 +1619,8 @@ class AnthropicProvider(BaseInferenceProvider):
         try:
             messages = self._build_messages(request)
 
-            # Make API call
             response = await self.client.messages.create(
-                model=model_name,
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
-                system=self._build_system(),
-                messages=messages,
+                **self._anthropic_request_kwargs(request, model_name, messages)
             )
 
             # Extract all text blocks so future provider tool-use blocks do not break parsing.
@@ -1637,6 +1659,41 @@ class AnthropicProvider(BaseInferenceProvider):
         except Exception as e:
             logger.error(f"Anthropic inference error: {e}")
             raise
+
+    def _anthropic_request_kwargs(
+        self,
+        request: QueryRequest,
+        model_name: str,
+        messages: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """messages.create arguments for this model.
+
+        The pinned SDK predates output_config and fallbacks, so they go in
+        extra_body; a model without either keeps the plain request.
+        """
+        request_kwargs: Dict[str, Any] = {
+            "model": model_name,
+            "max_tokens": request.max_tokens,
+            "system": self._build_system(),
+            "messages": messages,
+        }
+        if self._supports_temperature(model_name):
+            request_kwargs["temperature"] = request.temperature
+        extra_body: Dict[str, Any] = {}
+        effort = self._reasoning_effort(request, model_name)
+        if effort in _ANTHROPIC_EFFORTS:
+            extra_body["output_config"] = {"effort": effort}
+            request_kwargs["max_tokens"] = self._reasoning_output_budget(
+                request.max_tokens, model_name, effort
+            )
+        if model_name in _ANTHROPIC_SERVER_FALLBACK_MODELS:
+            extra_body["fallbacks"] = "default"
+            request_kwargs["extra_headers"] = {
+                "anthropic-beta": _ANTHROPIC_SERVER_FALLBACK_BETA
+            }
+        if extra_body:
+            request_kwargs["extra_body"] = extra_body
+        return request_kwargs
 
     def _build_messages(self, request: QueryRequest) -> List[Dict[str, Any]]:
         """Build Anthropic messages with an optional cache breakpoint."""
@@ -1781,7 +1838,7 @@ class AnthropicProvider(BaseInferenceProvider):
         return {
             "provider": "anthropic",
             "status": "healthy" if self.client else "unhealthy",
-            "models_available": ["claude-sonnet-4-6", "claude-opus-4-6"],
+            "models_available": ["claude-sonnet-5-5", "claude-opus-5-5"],
         }
 
 
