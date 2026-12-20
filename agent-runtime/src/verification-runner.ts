@@ -1,5 +1,7 @@
-// Per-mode check runner. It runs as PID 1 of the credential-free verification container,
-// so checks (same uid) cannot kill or stop it; its stdout carries only check records.
+// Per-mode check runner inside the credential-free verification container. Its checks run beside it as the same user:
+// they can write to its stdout, and kill or freeze it, because PID 1 is the container's init and not the runner.
+// They cannot choose its exit status, so the host believes its records only when that status backs them. This takes a
+// kernel that keeps them out of the runner's and init's memory, which settleIsolation() in verification.ts sees to.
 import { spawn } from "node:child_process";
 import { chmodSync, cpSync, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -22,7 +24,7 @@ export interface RunnerDeps {
   /** Fresh HOME and TMPDIR plus a task-local Redis; returns them as environment. */
   startServices(seq: number): Promise<Record<string, string>>;
   execute(check: RunnerCheck, options: { cwd: string; env: Record<string, string>; logPath: string; timeoutMs: number; maxLogBytes: number }): Promise<ExecuteResult>;
-  /** Kills every process the check (or its services) left behind. */
+  /** Kills every process the check (or its services) left behind; rejects when some are still alive. */
   reap(): Promise<void>;
   emit(line: string): void;
   now(): number;
@@ -43,7 +45,8 @@ export async function runModeChecks(spec: RunnerSpec, deps: RunnerDeps): Promise
       const env = checkEnv(await deps.startServices(seq));
       result = await deps.execute(check, { cwd, env, logPath: path.join("/out", `${check.file}.log`), timeoutMs: check.timeoutMs, maxLogBytes: MAX_LOG_BYTES });
     } catch { result = { exit: null, timedOut: false, logTruncated: false, cause: "check_setup_failed" }; }
-    finally { await deps.reap(); }
+    // A process that outlives its check could tamper with the next one, so the mode ends here.
+    try { await deps.reap(); } catch { result = { ...result, exit: null, cause: result.cause ?? "check_processes_survived" }; }
     const record: RunnerRecord = { pi_verify: 1, seq, name: check.name, exit: result.exit, timed_out: result.timedOut, duration_ms: Math.max(0, deps.now() - started), log_truncated: result.logTruncated, ...(result.cause ? { cause: result.cause } : {}) };
     records.push(record); deps.emit(`${JSON.stringify(record)}\n`);
     if (record.exit === null) break;
@@ -72,6 +75,22 @@ export function parseRunnerRecords(stdout: string, expected: string[]): { record
   return { records };
 }
 
+/** The mode runner's exit status: every check passed, or it finished and some check did not. Any other status means it never finished. */
+export const RUNNER_EXIT = { passed: 0, notPassed: 10 } as const;
+export function runnerExit(spec: RunnerSpec, records: RunnerRecord[]): number {
+  return records.length === spec.checks.length && records.every(record => record.exit === 0) ? RUNNER_EXIT.passed : RUNNER_EXIT.notPassed;
+}
+
+/**
+ * Why a complete set of records is still not to be believed, or undefined when it is. A forged pass has to replace the
+ * runner's own record, and a runner that was stopped from writing it, or that wrote a failure, does not end with the
+ * status of a pass. A record of a failure needs nothing to back it.
+ */
+export function untrustedExit(exit: number | null, records: RunnerRecord[]): string | undefined {
+  if (exit !== RUNNER_EXIT.passed && exit !== RUNNER_EXIT.notPassed) return "runner_killed";
+  return exit === RUNNER_EXIT.notPassed && records.every(record => record.exit === 0) ? "runner_exit_mismatch" : undefined;
+}
+
 function writable(directory: string) {
   chmodSync(directory, 0o700);
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -98,9 +117,14 @@ export function writeNewFiles(root: string, files: RunnerFile[]): void {
   }
 }
 
+/** Empties the disk the workspace is on: tools also read settings from the directories above theirs, so a file left there would reach the next check. */
+export function clearScratch(disk = path.dirname(WORKSPACE)): void {
+  for (const entry of readdirSync(disk)) rmSync(path.join(disk, entry), { recursive: true, force: true });
+}
+
 /** Copies the read-only candidate into a fresh workspace; baseline mode restores the trusted test/config paths, then `files` are added. */
 export function prepareWorkspace(mode: RunnerSpec["mode"], baselinePaths: string[], checkCwd: string, files: RunnerFile[] = []): string {
-  rmSync(WORKSPACE, { recursive: true, force: true });
+  clearScratch();
   mkdirSync(WORKSPACE, { mode: 0o700 });
   cpSync("/candidate", WORKSPACE, { recursive: true, force: true, preserveTimestamps: false, mode: 0 });
   writable(WORKSPACE);
@@ -167,17 +191,29 @@ export function execute(check: RunnerCheck, options: { cwd: string; env: Record<
   });
 }
 
-/** SIGKILLs every live process except this runner. Zombies are already dead and are skipped. */
+/**
+ * Live processes other than this runner and PID 1, the container's init, which nothing inside can kill.
+ * Zombies are already dead. A process chooses its own name, so the state is what follows the last ")".
+ */
+export function leftovers(proc = "/proc", self = process.pid): number[] {
+  return readdirSync(proc).filter(name => /^\d+$/.test(name)).map(Number).filter(pid => pid !== 1 && pid !== self).filter(pid => {
+    try { const stat = readFileSync(path.join(proc, String(pid), "stat"), "utf8"); return !stat.slice(stat.lastIndexOf(")")).startsWith(") Z"); }
+    catch { return false; }
+  });
+}
+
+/**
+ * SIGKILLs every process the check left behind, and rejects if some are still alive after five seconds. One kill(-1)
+ * reaches them all at once, except PID 1 and this runner; going through /proc would miss a process that keeps forking.
+ */
 export async function reap(): Promise<void> {
   if (!existsSync("/proc/self/stat")) return;
-  for (let round = 0; round < 50; round++) {
-    const alive = readdirSync("/proc").filter(name => /^\d+$/.test(name) && Number(name) !== process.pid).filter(pid => {
-      try { return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; }
-    });
-    if (!alive.length) return;
-    for (const pid of alive) { try { process.kill(Number(pid), "SIGKILL"); } catch { /* exited */ } }
+  try { process.kill(-1, "SIGKILL"); } catch { /* nothing was left */ }
+  for (let round = 0; round < 250; round++) {
+    if (!leftovers().length) return;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
+  throw new Error("check_processes_survived");
 }
 
 export const containerDeps: RunnerDeps = {
