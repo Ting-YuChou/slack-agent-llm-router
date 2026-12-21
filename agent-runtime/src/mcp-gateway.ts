@@ -42,6 +42,7 @@ export interface McpGatewayOptions {
   onAudit?: (event: McpAuditEvent) => void;
   upstreamHeaders?: () => Promise<Record<string, string>>;
   healthCheck?: () => Promise<boolean>;
+  /** Throws to refuse a tool call. It may rewrite the arguments in place; the upstream receives them as rewritten. */
   authorizeTool?: (tool: string, args: Record<string, unknown>, claims: McpClaims) => void;
   transformResponse?: (method: string, tool: string, value: Record<string, any>) => void;
   callLedger?: McpCallLedger;
@@ -154,7 +155,8 @@ export function createMcpGatewayServer(options: McpGatewayOptions) {
         upstream = await fetch(upstreamUrl, {
           method: "POST",
           headers,
-          body: raw.toString("utf8"),
+          // The message as checked and rewritten: the client's own bytes could read differently to another parser.
+          body: JSON.stringify(message),
           signal: controller.signal,
         });
       } catch (error) {
