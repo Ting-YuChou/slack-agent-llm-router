@@ -75,6 +75,17 @@ test("ClickHouse policy keeps allowed aggregate queries working", () => {
   }
 });
 
+test("ClickHouse policy refuses bind parameters, which it never sees", () => {
+  // mcp-clickhouse fills {name:Type} placeholders from params after this check, so an Identifier after IN could name any table.
+  const query = "SELECT count() FROM agent_mcp.run_metrics_hourly WHERE 1 IN {t:Identifier}";
+  for (const params of [{ t: "default.agent_runs" }, "t=default.agent_runs"]) {
+    assert.throws(() => authorizeClickHouseTool("run_query", { query, params }, clickhouse), (error: any) => error.code === "policy_denied" && /query parameters/i.test(error.message));
+  }
+  for (const params of [null, {}]) {
+    assert.doesNotThrow(() => authorizeClickHouseTool("run_query", { query: "SELECT count() FROM agent_mcp.run_metrics_hourly", params }, clickhouse));
+  }
+});
+
 test("ClickHouse policy denies table, comment, quoting and table-function bypasses", () => {
   for (const query of [
     "SELECT * FROM agent_mcp.run_metrics_hourly, default.agent_runs",

@@ -74,6 +74,9 @@ export function authorizeClickHouseTool(tool: string, args: Record<string, unkno
     return;
   }
   if (tool !== "run_query" || typeof args.query !== "string" || Buffer.byteLength(args.query) > 8192) deny("ClickHouse query is invalid");
+  // mcp-clickhouse fills {name:Type} placeholders from params after this check, so an Identifier there could name any table.
+  const params = args.params;
+  if (params != null && (typeof params !== "object" || Object.keys(params).length > 0)) deny("ClickHouse query parameters are not allowed");
   const query = args.query!.trim().replace(/;\s*$/, "").trimEnd();
   if (!/^select\b/i.test(query) || query.includes(";") || /\b(insert|update|delete|drop|alter|create|truncate|attach|detach|grant|revoke|system|outfile)\b/i.test(query) ||
       CLICKHOUSE_TABLE_FUNCTIONS.test(query) || /\bsettings\b/i.test(query)) deny("ClickHouse query is not read-only");

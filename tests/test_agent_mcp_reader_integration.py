@@ -4,8 +4,11 @@ Requires the observability ClickHouse with the agent MCP overlay
 (agent-mcp-users.xml mounted and agent-mcp-views.sql applied).
 """
 
+import json
 import os
+import subprocess
 import unittest
+from pathlib import Path
 
 
 @unittest.skipUnless(
@@ -65,6 +68,28 @@ class AgentMcpReaderIntegrationTests(unittest.TestCase):
             with self.subTest(view=view):
                 result = self.reader.query(f"SELECT count() FROM agent_mcp.{view}")
                 self.assertEqual(len(result.result_rows), 1)
+
+    def test_reader_accepts_the_limits_the_mcp_gateway_appends(self):
+        # The gateway's policy appends its own SETTINGS clause to every query.
+        # The reader's profile is readonly, so ClickHouse must take it as no change.
+        policy = (
+            Path(__file__).resolve().parents[1] / "agent-runtime/dist/src/mcp-policy.js"
+        )
+        program = (
+            f"const {{ authorizeClickHouseTool }} = await import({json.dumps(policy.as_uri())});"
+            "const args = { query: 'SELECT count() FROM agent_mcp.run_metrics_hourly' };"
+            "authorizeClickHouseTool('run_query', args, {});"
+            "process.stdout.write(args.query);"
+        )
+        query = subprocess.run(
+            ["node", "--input-type=module", "-e", program],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertIn("\nSETTINGS max_execution_time=5", query)
+        result = self.reader.query(query)
+        self.assertEqual(len(result.result_rows), 1)
 
 
 if __name__ == "__main__":

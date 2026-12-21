@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import { createMcpGatewayServer, MCP_SESSION_MESSAGE_ALLOWANCE, McpCallLedger, type McpAuditEvent } from "../src/mcp-gateway.js";
 import { issueMcpToken, type McpClaims } from "../src/mcp-token.js";
-import { authorizeGitHubTool } from "../src/mcp-policy.js";
+import { authorizeClickHouseTool, authorizeGitHubTool } from "../src/mcp-policy.js";
 
 const secret = "mcp-test-secret";
 const baseClaims: McpClaims = {
@@ -38,7 +38,7 @@ async function post(url: string, body: unknown, bearer = token(), headers: Recor
   return fetch(`${url}/mcp`, {
     method: "POST",
     headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
-    body: JSON.stringify(body),
+    body: typeof body === "string" ? body : JSON.stringify(body),
   });
 }
 
@@ -275,4 +275,45 @@ test("gateway audits run, session, user and an argument hash but never raw argum
   assert.notEqual(audits[1]!.args_sha256, audits[0]!.args_sha256);
   assert.equal(audits[1]!.error_code, "scope_forbidden");
   assert.equal(JSON.stringify(audits).includes("raw-argument-marker"), false);
+});
+
+test("gateway forwards the request it checked, with its policy's rewrites", async (t) => {
+  const forwarded: string[] = [];
+  const upstream = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => {
+      forwarded.push(body);
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } }));
+    });
+  });
+  const upstreamUrl = await listen(upstream);
+  const clickhouseClaims: McpClaims = { ...baseClaims, server: "clickhouse", scope: { database: "agent_mcp" }, tools: ["run_query"] };
+  const githubClaims: McpClaims = { ...baseClaims, tools: ["get_job_logs"] };
+  const clickhouse = createMcpGatewayServer({ server: "clickhouse", allowedTools: clickhouseClaims.tools, authorizeTool: authorizeClickHouseTool, signingSecret: secret, upstreamUrl: `${upstreamUrl}/mcp` });
+  const github = createMcpGatewayServer({ ...gatewayPolicy, allowedTools: githubClaims.tools, signingSecret: secret, upstreamUrl: `${upstreamUrl}/mcp` });
+  const clickhouseUrl = await listen(clickhouse);
+  const githubUrl = await listen(github);
+  t.after(async () => { await close(clickhouse); await close(github); await close(upstream); });
+  const call = (name: string, args: Record<string, unknown>) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+  const forwardedArguments = () => JSON.parse(forwarded.at(-1)!).params.arguments;
+
+  // The query reaches ClickHouse with the limits the policy appended.
+  const checked = { query: "SELECT count() FROM agent_mcp.run_metrics_hourly" };
+  assert.equal((await post(clickhouseUrl, call("run_query", { ...checked }), token(clickhouseClaims))).status, 200);
+  authorizeClickHouseTool("run_query", checked, clickhouseClaims);
+  assert.deepEqual(forwardedArguments(), checked);
+  // The policy reads the last of two keys; an upstream parser that kept the first would run a query nobody checked.
+  const twoQueries = '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_query","arguments":{"query":"SELECT * FROM system.users","query":"SELECT count() FROM agent_mcp.run_metrics_hourly"}}}';
+  assert.equal((await post(clickhouseUrl, twoQueries, token(clickhouseClaims))).status, 200);
+  assert.doesNotMatch(forwarded.at(-1)!, /system\.users/);
+  assert.deepEqual(forwardedArguments(), checked);
+
+  // GitHub job logs: the line limit the policy checked is the one the upstream applies.
+  assert.equal((await post(githubUrl, call("get_job_logs", { owner: "acme", repo: "widgets", job_id: 7, tail: 50 }), token(githubClaims))).status, 200);
+  assert.deepEqual(forwardedArguments(), { owner: "acme", repo: "widgets", job_id: 7, tail_lines: 50 });
+  assert.equal((await post(githubUrl, call("get_job_logs", { owner: "acme", repo: "widgets", job_id: 7 }), token(githubClaims))).status, 200);
+  assert.deepEqual(forwardedArguments(), { owner: "acme", repo: "widgets", job_id: 7, tail_lines: 500 });
+  assert.equal(forwarded.length, 4);
 });
