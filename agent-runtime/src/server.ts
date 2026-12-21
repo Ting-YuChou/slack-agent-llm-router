@@ -48,7 +48,7 @@ import { taskMode } from "./task-mode.js";
 import { workflowMode } from "./structured-workflow.js";
 import type { CiRepairs } from "./ci-repair.js";
 import { assertImageManifest, assertImageMatchesHost } from "./image-manifest.js";
-import { loadProfile, type VerificationProfile } from "./verification.js";
+import { loadProfile, settleIsolation, type VerificationProfile } from "./verification.js";
 import { createQualityServices } from "./workflow-runtime.js";
 import { DEFAULT_DIFF_LIMITS, WorktreeManager, writerGitDir } from "./worktree-manager.js";
 import { parseGraderConfig } from "./grader-config.js";
@@ -444,7 +444,9 @@ export async function createProductionServer() {
   if (trustedProfile) {
     if (await inspectImageDigest(trustedProfile.profile.image) === "missing") throw new Error("Pinned verification image is missing; build Dockerfile.verification and configure its digest");
     if (!await readImageFile(trustedProfile.profile.image, "/opt/pi/dist/src/verification-entry.js")) throw new Error("Verification image is missing the trusted runner");
-    if (trustedProfile.profile.isolation !== "per_check" && !await readImageFile(trustedProfile.profile.image, "/opt/pi/dist/src/verification-runner.js")) throw new Error("Verification image must be rebuilt with the per-mode runner (or set isolation: per_check)");
+    const isolation = await settleIsolation(trustedProfile.profile.isolation, file => readImageFile(trustedProfile.profile.image, file));
+    if (isolation !== trustedProfile.profile.isolation) console.error(JSON.stringify({ event: "agent_verification_isolation_changed", isolation, reason: "kernel.yama.ptrace_scope is below 1 on the Docker host" }));
+    trustedProfile.profile.isolation = isolation;
     if (trustedProfile.profile.structuredWorkflow?.enabled && !await readImageFile(image, "/opt/pi/extensions/workflow-agent.ts")) throw new Error("Agent image must be rebuilt with workflow-agent extension");
     if (!await readImageFile(image, "/opt/pi/extensions/grader.ts")) throw new Error("Agent image must be rebuilt with the isolated grader extension");
     if (!await readImageFile(image, "/opt/pi/extensions/checks.ts")) throw new Error("Agent image must be rebuilt with the run_checks extension");

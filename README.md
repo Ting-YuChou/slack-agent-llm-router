@@ -328,7 +328,10 @@ and adds OTEL traces, Grafana, and owner feedback. See the
 Repository profiles can additionally enable isolated verification, a fresh Sol high
 grader, bounded repairs and owner-approved CI repair draft PRs. See the
 [verification and CI repair guide](docs/agent-verification-ci.md) for setup and
-the boundaries between local tests and live integration acceptance.
+the boundaries between local tests and live integration acceptance. A profile's
+checks share a container only when the Docker host's `kernel.yama.ptrace_scope`
+is 1 or more; otherwise one check could tamper with another's result, so the
+runtime gives each check its own container.
 
 1. In Slack, create an app **from a manifest** and paste
    [slack/app-manifest.demo.yaml](slack/app-manifest.demo.yaml).

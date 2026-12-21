@@ -6,7 +6,7 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { validateWorkspacePath } from "./policy.js";
 import { redact } from "./telemetry.js";
-import { parseRunnerRecords, MAX_LOG_BYTES, type RunnerFile, type RunnerSpec } from "./verification-runner.js";
+import { parseRunnerRecords, untrustedExit, MAX_LOG_BYTES, type RunnerFile, type RunnerSpec } from "./verification-runner.js";
 import { excerpt, MAX_REPORT_BYTES, parseDiagnostics, parseJUnit, type CheckFailure } from "./check-report.js";
 import { dockerUnavailable, HarnessError } from "./error-taxonomy.js";
 import type { FixerSpec } from "./fixers.js";
@@ -26,7 +26,7 @@ export interface VerificationProfile {
   ciCheckout?: "head" | "merge";
   slack?: { team_id: string; channel_id: string; user_id: string }; workflows?: string[];
   structuredWorkflow?: { enabled: boolean; concurrency: number; maxCostUsd: number; activeTimeoutMs: number; discoveryCostUsd: number; degradeUnknown?: boolean };
-  /** per_mode (default): one container per mode, each check isolated inside it; per_check: one container per check. */
+  /** per_mode (default): one container per mode, each check isolated inside it, where the host allows it (settleIsolation); per_check: one container per check. */
   isolation?: "per_mode" | "per_check";
   /** The writer's own run_checks calls: which checks run by default and how many calls a run gets. */
   writerChecks?: { defaultChecks: string[]; maxCalls: number; reserveMs?: number };
@@ -98,6 +98,18 @@ export async function loadProfile(file: string, repo: string, worktreeRoot: stri
   }
   const data = await readFile(resolved);
   return { profile: validateProfile(JSON.parse(data.toString())), checksum: createHash("sha256").update(data).digest("hex") };
+}
+/**
+ * How this Docker host can isolate checks; `read` returns a file as a container of the verification image sees it, or "".
+ * Checks may share a container only where the kernel keeps one user's processes out of each other's memory (Yama's
+ * ptrace_scope). Elsewhere a check could rewrite the container's init, and with it every later result.
+ */
+export async function settleIsolation(configured: VerificationProfile["isolation"], read: (file: string) => Promise<string>): Promise<"per_mode" | "per_check"> {
+  if (configured === "per_check") return "per_check";
+  const runner = await read("/opt/pi/dist/src/verification-runner.js");
+  const separated = Number.parseInt(await read("/proc/sys/kernel/yama/ptrace_scope"), 10) >= 1;
+  if (!runner || (separated && !runner.includes("RUNNER_EXIT"))) throw new Error("Verification image must be rebuilt with the current per-mode runner (or set isolation: per_check)");
+  return separated ? "per_mode" : "per_check";
 }
 interface CandidateFile { file: string; mode: number; content: Buffer }
 const MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024;
@@ -182,6 +194,8 @@ export type RunContainer = (run: { name: string; args: string[]; timeoutMs: numb
 export const runDockerContainer: RunContainer = async ({ name, args, timeoutMs, signal }) => {
   const stop = () => { void exec("docker", ["kill", name], { timeout: 5000 }).catch(() => {}); };
   signal.addEventListener("abort", stop, { once: true });
+  // At the timeout exec sends SIGTERM, which the client passes on; a container whose main process is frozen never acts on it.
+  const frozen = setTimeout(stop, timeoutMs + 1000);
   try {
     const result = await exec("docker", args, { timeout: timeoutMs, signal, maxBuffer: 4 * 1024 * 1024, env: { PATH: process.env.PATH } });
     return { output: result.stdout + result.stderr, stdout: result.stdout, exit: 0, timedOut: false };
@@ -189,7 +203,7 @@ export const runDockerContainer: RunContainer = async ({ name, args, timeoutMs, 
     if (dockerUnavailable(error)) throw new HarnessError("docker_unavailable", "Docker is unavailable for verification");
     const output = String(error.stdout ?? "") + String(error.stderr ?? "");
     return { output, stdout: String(error.stdout ?? ""), exit: typeof error.code === "number" && ![125, 126, 127].includes(error.code) && !error.killed ? error.code : null, timedOut: error.killed === true && !signal.aborted };
-  } finally { signal.removeEventListener("abort", stop); }
+  } finally { clearTimeout(frozen); signal.removeEventListener("abort", stop); }
 };
 
 async function removeDockerContainer(id: string): Promise<void> {
@@ -235,6 +249,8 @@ export function combineStatus(checks: VerificationCheck[]): CheckStatus {
   return checks.some(c => c.status === "unknown") ? "unknown" : checks.every(c => c.status === "passed") ? "passed" : "failed";
 }
 
+/** Starts the trusted runner. Without the flag, SIGUSR1 opens Node's debugger, and a check, being the same user, could drive the runner from it. */
+const RUNNER_COMMAND = ["node", "--disable-sigusr1", "/opt/pi/dist/src/verification-entry.js"];
 type Mode = "baseline" | "candidate";
 export class DockerVerifier {
   private readonly active = new Set<string>();
@@ -287,7 +303,7 @@ export class DockerVerifier {
   private async runModeContainer(candidate: Candidate, mode: Mode, checks: VerificationCheckSpec[], out: string, signal: AbortSignal, files: RunnerFile[] = []): Promise<VerificationCheck[]> {
     const container = "pi-verify-" + randomUUID();
     const spec: RunnerSpec = { runner: "mode", mode, baselinePaths: this.profile.baselinePaths, checks: checks.map(check => ({ name: check.name, file: checkFileName(check.name), argv: checkArgv(check), cwd: check.cwd, timeoutMs: check.timeoutMs })), ...(files.length ? { files } : {}) };
-    const args = ["run", "--rm", "--name", container, ...this.isolationArgs(candidate, out), this.profile.image, "node", "/opt/pi/dist/src/verification-entry.js", JSON.stringify(spec)];
+    const args = ["run", "--rm", "--name", container, ...this.isolationArgs(candidate, out), this.profile.image, ...RUNNER_COMMAND, JSON.stringify(spec)];
     // Each check's own timeout plus workspace copy and Redis start-up.
     const timeoutMs = checks.reduce((total, check) => total + check.timeoutMs + 15_000, 30_000);
     this.active.add(container);
@@ -300,7 +316,7 @@ export class DockerVerifier {
     }
     finally { if (this.active.has(container)) await this.remove(container); }
     signal.throwIfAborted();
-    const { records, violation } = parseRunnerRecords(result.stdout ?? "", checks.map(check => check.name));
+    const { records, violation: malformed } = parseRunnerRecords(result.stdout ?? "", checks.map(check => check.name));
     const results: VerificationCheck[] = [];
     for (const record of records) {
       const check = checks[record.seq - 1];
@@ -313,15 +329,18 @@ export class DockerVerifier {
         ...(record.timed_out ? { timed_out: true, cause: "check_timeout" } : exit === null ? { cause: record.cause ?? "check_runner_failed" } : {}) });
     }
     const unknown = (check: VerificationCheckSpec, cause: string, timedOut = false): VerificationCheck => ({ name: `${mode}:${check.name}`, kind: checkKind(check), status: "unknown", exit_code: null, cause, ...(timedOut ? { timed_out: true } : {}) });
+    // A complete set needs the runner's own ending behind it: a check can write records, then kill or freeze the runner.
+    const unbacked = results.length === checks.length && results.at(-1)?.status !== "unknown" ? (result.timedOut ? "mode_timeout" : untrustedExit(result.exit, records)) : undefined;
+    const violation = malformed ?? unbacked;
     // A forged or duplicated record means the latest accepted one cannot be trusted either.
-    if (violation) results.splice(Math.max(0, results.length - 1), 1, unknown(checks[Math.max(0, results.length - 1)], violation));
+    if (violation) results.splice(Math.max(0, results.length - 1), 1, unknown(checks[Math.max(0, results.length - 1)], violation, violation === "mode_timeout"));
     else if (results.length < checks.length && results.at(-1)?.status !== "unknown") results.push(unknown(checks[results.length], result.timedOut ? "mode_timeout" : "runner_incomplete", result.timedOut));
     return results;
   }
   private async runCheck(candidate: Candidate, mode: Mode, check: VerificationCheckSpec, out: string, signal: AbortSignal): Promise<VerificationCheck> {
     const started = performance.now();
     const container = "pi-verify-" + randomUUID();
-    const args = ["run", "--rm", "--name", container, ...this.isolationArgs(candidate, out), this.profile.image, "node", "/opt/pi/dist/src/verification-entry.js", JSON.stringify({ ...check, argv: checkArgv(check), mode, baselinePaths: this.profile.baselinePaths })];
+    const args = ["run", "--rm", "--name", container, ...this.isolationArgs(candidate, out), this.profile.image, ...RUNNER_COMMAND, JSON.stringify({ ...check, argv: checkArgv(check), mode, baselinePaths: this.profile.baselinePaths })];
     this.active.add(container);
     let result: ContainerResult;
     try { result = await this.runContainer({ name: container, args, timeoutMs: check.timeoutMs, signal }); }

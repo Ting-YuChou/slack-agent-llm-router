@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { CandidateStore, DockerVerifier, validateProfile } from '../src/verification.js';
+import { CandidateStore,DockerVerifier,validateProfile,settleIsolation } from '../src/verification.js';
 import { BudgetLedger } from '../src/budget-ledger.js';
 import { ControlStore } from '../src/ci-control.js';
 import type { GraderProcessFactory } from '../src/grader.js';
@@ -87,6 +87,42 @@ test('real Docker per-mode runner gives every check a fresh workspace, HOME, Red
       assert.equal(byName['candidate:hangs']?.status,'unknown');
       assert.equal(byName['candidate:hangs']?.timed_out,true);
       assert.equal(result.status,'unknown');
+    } finally { await verifier.stop(); }
+  } finally { await rm(root,{ recursive: true,force: true }); }
+});
+
+test('real Docker verifier does not believe a check that forges its record, and leaves nothing of it running', { skip: !process.env.PI_AGENT_VERIFICATION_TEST_IMAGE }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(),'docker-forgery-'));
+  const repo = path.join(root,'repo'); await mkdir(path.join(repo,'src'),{ recursive: true });
+  const git = (...args: string[]) => execFileSync('git',['-C',repo,...args]).toString().trim();
+  try {
+    git('init','-q'); await writeFile(path.join(repo,'src/value.txt'),'v');
+    git('add','.'); git('-c','user.name=Test','-c','user.email=t@example.com','commit','-qm','baseline'); const baseline = git('rev-parse','HEAD');
+    const check = (name: string,argv: string[]) => ({ name,argv,cwd: '.',timeoutMs: 30_000 });
+    const pass = JSON.stringify({ pi_verify: 1,seq: 1,name: 'forges',exit: 0,timed_out: false,duration_ms: 1,log_truncated: false });
+    // PID 1 holds the container's stdout too, so any check can write a record there.
+    const forges = check('forges',['sh','-c','printf "%s\\n" "$1" > /proc/1/fd/1; kill -9 $PPID; sleep 1; exit 1','sh',pass]);
+    const debugs = check('debugs',['python','-c',"import os,signal,socket,sys,time\nos.kill(os.getppid(),signal.SIGUSR1)\ntime.sleep(1)\nsys.exit(1 if socket.socket().connect_ex(('127.0.0.1',9229)) == 0 else 0)"]);
+    const hides = check('hides',['python','-c',"import os,time\nif os.fork() == 0:\n  os.setsid(); open('/proc/self/comm','w').write('x) Z')\n  time.sleep(300)\ntime.sleep(0.5)"]);
+    const alone = check('alone',['python','-c',"import os,sys\ndef name(pid):\n  try: return open('/proc/%s/comm' % pid).read().strip()\n  except OSError: return ''\nsys.exit([pid for pid in os.listdir('/proc') if pid.isdigit() and name(pid) == 'x) Z'] != [])"]);
+    const forks = check('forks',['python','-c',"import os,time\nif os.fork() == 0:\n  os.setsid(); open('/proc/self/comm','w').write('x) Z')\n  while True:\n    if os.fork(): os._exit(0)\ntime.sleep(0.5)"]);
+    const reaches = check('reaches',['python','-c',"import os,sys\nfor pid in (1,os.getppid()):\n  try: open('/proc/%d/mem' % pid,'r+b').close()\n  except OSError: continue\n  sys.exit('process %d can be rewritten' % pid)"]);
+    const plants = check('plants',['sh','-c','echo "*" > ../.gitignore; mkdir -p ../node_modules']);
+    const above = check('above',['sh','-c','test "$(ls -A ..)" = check']);
+    const image = process.env.PI_AGENT_VERIFICATION_TEST_IMAGE!;
+    const profile = validateProfile({ id: 'docker-forgery',repository: 'org/repo',image,rubric: ['correct'],allowedPaths: ['src/'],checks: [forges,debugs,hides,forks,reaches,alone,plants,above] });
+    const candidate = await new CandidateStore(path.join(root,'artifacts')).create(repo,baseline,'forgery');
+    const verifier = new DockerVerifier(profile);
+    const run = async (...checks: typeof profile.checks) => (await verifier.verify(candidate,new AbortController().signal,['candidate'],checks)).checks.map(item => `${item.name}=${item.status}:${item.cause ?? ''}`);
+    try {
+      assert.deepEqual(await run(forges),['candidate:forges=unknown:runner_killed']);
+      assert.deepEqual(await run(debugs),['candidate:debugs=passed:'],'SIGUSR1 neither opens a debugger nor stops the runner');
+      assert.deepEqual(await run(hides,alone),['candidate:hides=passed:','candidate:alone=passed:'],'a process cannot hide from the reaper behind its name');
+      assert.deepEqual(await run(forks,alone),['candidate:forks=passed:','candidate:alone=passed:'],'nor dodge it by forking');
+      assert.deepEqual(await run(plants,above),['candidate:plants=passed:','candidate:above=passed:'],'settings left above the workspace are gone');
+      const read = async (file: string) => { try { return execFileSync('docker',['run','--rm','--network','none','--entrypoint','cat',image,file],{ stdio: ['ignore','pipe','ignore'] }).toString(); } catch { return ''; } };
+      const shared = await settleIsolation('per_mode',read) === 'per_mode';
+      assert.deepEqual(await run(reaches),[`candidate:reaches=${shared ? 'passed' : 'failed'}:`],'checks share a container exactly where they cannot rewrite the runner or init');
     } finally { await verifier.stop(); }
   } finally { await rm(root,{ recursive: true,force: true }); }
 });
