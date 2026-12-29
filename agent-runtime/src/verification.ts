@@ -1,9 +1,10 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { mkdir, readFile, writeFile, lstat, copyFile, realpath, open } from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { validateWorkspacePath } from "./policy.js";
 import { redact } from "./telemetry.js";
 import { parseRunnerRecords, untrustedExit, MAX_LOG_BYTES, type RunnerFile, type RunnerSpec } from "./verification-runner.js";
@@ -191,23 +192,56 @@ export class CandidateStore {
 export interface ContainerResult { output: string; exit: number | null; timedOut: boolean; stdout?: string }
 export type RunContainer = (run: { name: string; args: string[]; timeoutMs: number; signal: AbortSignal }) => Promise<ContainerResult>;
 
-export const runDockerContainer: RunContainer = async ({ name, args, timeoutMs, signal }) => {
-  const stop = () => { void exec("docker", ["kill", name], { timeout: 5000 }).catch(() => {}); };
-  signal.addEventListener("abort", stop, { once: true });
-  // At the timeout exec sends SIGTERM, which the client passes on; a container whose main process is frozen never acts on it.
-  const frozen = setTimeout(stop, timeoutMs + 1000);
-  try {
-    const result = await exec("docker", args, { timeout: timeoutMs, signal, maxBuffer: 4 * 1024 * 1024, env: { PATH: process.env.PATH } });
-    return { output: result.stdout + result.stderr, stdout: result.stdout, exit: 0, timedOut: false };
-  } catch (error: any) {
-    if (dockerUnavailable(error)) throw new HarnessError("docker_unavailable", "Docker is unavailable for verification");
-    const output = String(error.stdout ?? "") + String(error.stderr ?? "");
-    return { output, stdout: String(error.stdout ?? ""), exit: typeof error.code === "number" && ![125, 126, 127].includes(error.code) && !error.killed ? error.code : null, timedOut: error.killed === true && !signal.aborted };
-  } finally { clearTimeout(frozen); signal.removeEventListener("abort", stop); }
-};
+/** Runs a docker command and returns what it printed. As in the rest of the runtime it gets only PATH from the environment, so every command reaches the Docker that runs the containers. */
+export async function docker(args: string[], timeout = 0): Promise<string> {
+  return (await exec("docker", args, { encoding: "utf8", timeout, env: { PATH: process.env.PATH } })).stdout;
+}
+
+/** Keeps the first MAX_LOG_BYTES of a stream and drops the rest: a noisy check still gets its result, as it does in per_mode. */
+function capture(stream: Readable) {
+  const chunks: Buffer[] = []; let room = MAX_LOG_BYTES; let truncated = false;
+  stream.on("data", (chunk: Buffer) => {
+    if (chunk.length > room) truncated = true;
+    if (room > 0) chunks.push(chunk.subarray(0, room));
+    room = Math.max(0, room - chunk.length);
+  });
+  return { text: () => Buffer.concat(chunks).toString(), marker: () => truncated ? "\n[log truncated]\n" : "" };
+}
+
+/** `docker kill` runs once a second from the deadline on; after this many the client is given up on. */
+const KILL_ATTEMPTS = 5;
+export const runDockerContainer: RunContainer = ({ name, args, timeoutMs, signal }) => new Promise((resolve, reject) => {
+  if (signal.aborted) { resolve({ output: "", stdout: "", exit: null, timedOut: false }); return; }
+  const client = spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH } });
+  const stdout = capture(client.stdout), stderr = capture(client.stderr);
+  const settle = (exit: number | null, timedOut = false) => resolve({ output: stdout.text() + stdout.marker() + stderr.text() + stderr.marker(), stdout: stdout.text(), exit, timedOut });
+  const kill = () => { void docker(["kill", name], 5000).catch(() => {}); };
+  let timedOut = false; let ending: NodeJS.Timeout | undefined;
+  // The client passes SIGTERM on, but a container whose main process is frozen never acts on it, and a kill can fail.
+  const end = () => {
+    client.kill("SIGTERM");
+    let attempts = 0;
+    ending ??= setInterval(() => { if (attempts++ < KILL_ATTEMPTS) kill(); else { client.kill("SIGKILL"); settle(null, timedOut); } }, 1000);
+  };
+  const deadline = setTimeout(() => { timedOut = true; end(); }, timeoutMs);
+  // A stopped run does not wait for its container to go; the caller removes it.
+  const abort = () => { clearTimeout(deadline); kill(); end(); settle(null); };
+  const over = () => { clearTimeout(deadline); clearInterval(ending); signal.removeEventListener("abort", abort); };
+  client.once("error", error => {
+    over();
+    if (dockerUnavailable(error)) reject(new HarnessError("docker_unavailable", "Docker is unavailable for verification"));
+    else settle(null);
+  });
+  client.once("close", code => {
+    over();
+    if (code !== 0 && dockerUnavailable({ stderr: stderr.text() })) reject(new HarnessError("docker_unavailable", "Docker is unavailable for verification"));
+    else settle(timedOut || code === null || [125, 126, 127].includes(code) ? null : code, timedOut);
+  });
+  signal.addEventListener("abort", abort, { once: true });
+});
 
 async function removeDockerContainer(id: string): Promise<void> {
-  try { await exec("docker", ["rm", "-f", id], { timeout: 5000 }); }
+  try { await docker(["rm", "-f", id], 5000); }
   catch (error: any) { if (!/No such (?:container|object)/i.test(String(error.stderr))) throw new HarnessError("verification_stop_unconfirmed", "verification_stop_unconfirmed"); }
 }
 
@@ -252,6 +286,8 @@ export function combineStatus(checks: VerificationCheck[]): CheckStatus {
 /** Starts the trusted runner. Without the flag, SIGUSR1 opens Node's debugger, and a check, being the same user, could drive the runner from it. */
 const RUNNER_COMMAND = ["node", "--disable-sigusr1", "/opt/pi/dist/src/verification-entry.js"];
 type Mode = "baseline" | "candidate";
+/** What a check may take on top of its own timeout: its container or workspace copy, and Redis. */
+export const CHECK_SETUP_MS = 15_000;
 export class DockerVerifier {
   private readonly active = new Set<string>();
   private readonly runContainer: RunContainer;
@@ -304,8 +340,7 @@ export class DockerVerifier {
     const container = "pi-verify-" + randomUUID();
     const spec: RunnerSpec = { runner: "mode", mode, baselinePaths: this.profile.baselinePaths, checks: checks.map(check => ({ name: check.name, file: checkFileName(check.name), argv: checkArgv(check), cwd: check.cwd, timeoutMs: check.timeoutMs })), ...(files.length ? { files } : {}) };
     const args = ["run", "--rm", "--name", container, ...this.isolationArgs(candidate, out), this.profile.image, ...RUNNER_COMMAND, JSON.stringify(spec)];
-    // Each check's own timeout plus workspace copy and Redis start-up.
-    const timeoutMs = checks.reduce((total, check) => total + check.timeoutMs + 15_000, 30_000);
+    const timeoutMs = checks.reduce((total, check) => total + check.timeoutMs + CHECK_SETUP_MS, 30_000);
     this.active.add(container);
     let result: ContainerResult;
     try { result = await this.runContainer({ name: container, args, timeoutMs, signal }); }
@@ -343,7 +378,8 @@ export class DockerVerifier {
     const args = ["run", "--rm", "--name", container, ...this.isolationArgs(candidate, out), this.profile.image, ...RUNNER_COMMAND, JSON.stringify({ ...check, argv: checkArgv(check), mode, baselinePaths: this.profile.baselinePaths })];
     this.active.add(container);
     let result: ContainerResult;
-    try { result = await this.runContainer({ name: container, args, timeoutMs: check.timeoutMs, signal }); }
+    // Nothing inside times the check, so what its set-up does not use of the allowance goes to the check.
+    try { result = await this.runContainer({ name: container, args, timeoutMs: check.timeoutMs + CHECK_SETUP_MS, signal }); }
     catch (error) {
       // No container can exist without a reachable Docker, so there is nothing left to stop.
       if (error instanceof HarnessError && error.causeCode === "docker_unavailable") this.active.delete(container);
@@ -369,10 +405,10 @@ export function parseVerificationCounts(output: string) {
   return { passed: passed ? Number(passed[1]) : null, failed: failed ? Number(failed[1]) : null };
 }
 
-/** A file the check wrote to /out; only a regular file within `max` bytes is read, never through a symlink. */
-async function readOut(file: string, max: number): Promise<Buffer | undefined> {
+/** A file at a path a container could write to: read only if it is a regular file within `max` bytes, never through a symlink there, and never waiting for the other end of a named pipe. */
+export async function readContainerFile(file: string, max: number): Promise<Buffer | undefined> {
   let handle;
-  try { handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  try { handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch { return undefined; }
   try {
     const stat = await handle.stat();
@@ -380,9 +416,9 @@ async function readOut(file: string, max: number): Promise<Buffer | undefined> {
     return await handle.readFile();
   } finally { await handle.close(); }
 }
-export const readReport = (out: string, name: string) => readOut(path.join(out, `${checkFileName(name)}.report`), MAX_REPORT_BYTES);
+export const readReport = (out: string, name: string) => readContainerFile(path.join(out, `${checkFileName(name)}.report`), MAX_REPORT_BYTES);
 /** The runner caps logs at 8 MiB plus its truncation marker. */
-export const readLog = async (out: string, name: string) => (await readOut(path.join(out, `${checkFileName(name)}.log`), MAX_LOG_BYTES + 64))?.toString();
+export const readLog = async (out: string, name: string) => (await readContainerFile(path.join(out, `${checkFileName(name)}.log`), MAX_LOG_BYTES + 64))?.toString();
 
 /** JUnit failures when the check has a parseable report, otherwise diagnostics parsed from its log. */
 async function checkFailures(check: VerificationCheckSpec, output: string, out: string): Promise<CheckFailure[]> {
