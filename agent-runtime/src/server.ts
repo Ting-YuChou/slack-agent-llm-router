@@ -48,7 +48,8 @@ import { taskMode } from "./task-mode.js";
 import { workflowMode } from "./structured-workflow.js";
 import type { CiRepairs } from "./ci-repair.js";
 import { assertImageManifest, assertImageMatchesHost } from "./image-manifest.js";
-import { loadProfile, settleIsolation, type VerificationProfile } from "./verification.js";
+import { docker, loadProfile, settleIsolation, type VerificationProfile } from "./verification.js";
+import { dockerUnavailable } from "./error-taxonomy.js";
 import { createQualityServices } from "./workflow-runtime.js";
 import { DEFAULT_DIFF_LIMITS, WorktreeManager, writerGitDir } from "./worktree-manager.js";
 import { parseGraderConfig } from "./grader-config.js";
@@ -440,13 +441,9 @@ export async function createProductionServer() {
   const tracing = AgentTracing.fromEnvironment();
   const observed = new Map<string, string>();
   const profilePath = process.env.PI_AGENT_VERIFICATION_PROFILE;
-  const trustedProfile = profilePath ? await loadProfile(profilePath, repoPath, worktreeRoot) : undefined;
+  const loadedProfile = profilePath ? await loadProfile(profilePath, repoPath, worktreeRoot) : undefined;
+  const trustedProfile = loadedProfile && { ...loadedProfile, profile: await verifiableProfile(loadedProfile.profile) };
   if (trustedProfile) {
-    if (await inspectImageDigest(trustedProfile.profile.image) === "missing") throw new Error("Pinned verification image is missing; build Dockerfile.verification and configure its digest");
-    if (!await readImageFile(trustedProfile.profile.image, "/opt/pi/dist/src/verification-entry.js")) throw new Error("Verification image is missing the trusted runner");
-    const isolation = await settleIsolation(trustedProfile.profile.isolation, file => readImageFile(trustedProfile.profile.image, file));
-    if (isolation !== trustedProfile.profile.isolation) console.error(JSON.stringify({ event: "agent_verification_isolation_changed", isolation, reason: "kernel.yama.ptrace_scope is below 1 on the Docker host" }));
-    trustedProfile.profile.isolation = isolation;
     if (trustedProfile.profile.structuredWorkflow?.enabled && !await readImageFile(image, "/opt/pi/extensions/workflow-agent.ts")) throw new Error("Agent image must be rebuilt with workflow-agent extension");
     if (!await readImageFile(image, "/opt/pi/extensions/grader.ts")) throw new Error("Agent image must be rebuilt with the isolated grader extension");
     if (!await readImageFile(image, "/opt/pi/extensions/checks.ts")) throw new Error("Agent image must be rebuilt with the run_checks extension");
@@ -749,42 +746,51 @@ async function probeMcpGateway(gatewayUrl: string): Promise<boolean> {
   }
 }
 
+/** The profile as this Docker host can run it: the image is there and current, and checks share a container only where that is safe. */
+export async function verifiableProfile(profile: VerificationProfile): Promise<VerificationProfile> {
+  if (await inspectImageDigest(profile.image) === "missing") throw new Error("Pinned verification image is missing; build Dockerfile.verification and configure its digest");
+  if (!await readImageFile(profile.image, "/opt/pi/dist/src/verification-entry.js")) throw new Error("Verification image is missing the trusted runner");
+  const isolation = await settleIsolation(profile.isolation, file => readImageFile(profile.image, file));
+  if (isolation !== profile.isolation) console.error(JSON.stringify({ event: "agent_verification_isolation_changed", isolation, reason: "kernel.yama.ptrace_scope is below 1, or not there, on the Docker host" }));
+  return { ...profile, isolation };
+}
+
 async function inspectImageDigest(image: string): Promise<string> {
   try {
-    return (await exec("docker", ["image", "inspect", "--format={{.Id}}", image], { encoding: "utf8" })).stdout.trim();
+    return (await docker(["image", "inspect", "--format={{.Id}}", image])).trim();
   } catch {
     return "missing";
   }
 }
 
+/** A file as a container of the image sees it, or "" when it is not there. A Docker that did not answer is an error, not a missing file. */
 async function readImageFile(image: string, filePath: string): Promise<string> {
   try {
-    return (await exec("docker", [
-      "run", "--rm", "--network", "none", "--read-only",
-      "--entrypoint", "cat", image, filePath,
-    ], { encoding: "utf8" })).stdout;
-  } catch {
-    return "";
+    return await docker(["run", "--rm", "--network", "none", "--read-only", "--entrypoint", "cat", image, filePath]);
+  } catch (error: any) {
+    // Docker's own failures are 125 and up; 1 is cat's.
+    if (error.code === 1 && !dockerUnavailable(error)) return "";
+    throw new Error(`Docker could not read ${filePath} from ${image}: ${String(error.stderr || error.message).trim().slice(0, 500)}`);
   }
 }
 
 /** Internal networks only isolate on engines with the CVE-2024-29018 fix. */
 async function refuseUnpatchedDocker(): Promise<void> {
   let version: string;
-  try { version = (await exec("docker", ["version", "--format", "{{.Server.Version}}"], { encoding: "utf8", timeout: 10_000 })).stdout.trim(); }
+  try { version = (await docker(["version", "--format", "{{.Server.Version}}"], 10_000)).trim(); }
   catch { throw new Error("Cannot read the Docker Engine version; refusing to start"); }
   if (engineVulnerable(version)) throw new Error(`Docker Engine ${version} lacks the CVE-2024-29018 fix (need 23.0.11, 25.0.5 or 26.0.0+); refusing to start`);
 }
 
 export async function cleanupOrphanAgentContainers(
-  docker: (args: string[]) => Promise<string> = async (args) => (await exec("docker", args, { encoding: "utf8" })).stdout,
+  run: (args: string[]) => Promise<string> = docker,
 ): Promise<void> {
-  const list = async (...filters: string[]) => (await docker(["ps", "-q", "--filter", "label=slack-pi-agent-session=true", ...filters]))
+  const list = async (...filters: string[]) => (await run(["ps", "-q", "--filter", "label=slack-pi-agent-session=true", ...filters]))
     .split("\n").map((value) => value.trim()).filter(Boolean);
   try {
     // A writer kept paused for reuse when the runtime died; some engines refuse to stop a paused container.
-    for (const containerId of await list("--filter", "status=paused")) await docker(["unpause", containerId]).catch(() => "");
-    for (const containerId of await list()) await docker(["stop", "--time", "5", containerId]);
+    for (const containerId of await list("--filter", "status=paused")) await run(["unpause", containerId]).catch(() => "");
+    for (const containerId of await list()) await run(["stop", "--time", "5", containerId]);
   } catch {
     throw new Error("Cannot confirm all orphan writers/verifiers/graders stopped; refusing rollback/startup");
   }

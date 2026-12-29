@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { runDockerContainer, type RunContainer } from "./verification.js";
+import { readContainerFile, runDockerContainer, type RunContainer } from "./verification.js";
 import { RESOURCE_LIMIT_FLAGS } from "./container-flags.js";
 import { hardenedGitEnv } from "./worktree-manager.js";
 
@@ -19,7 +19,14 @@ export interface FixOutcome { fixes: FixResult[]; cause?: "fixer_failed" | "fixe
 export type RunFixer = (fixer: FixerSpec, workspace: string, signal: AbortSignal) => Promise<{ exit: number | null; timedOut: boolean }>;
 
 const lines = (out: string) => out.split("\0").filter(Boolean);
-const digest = async (file: string) => { try { return createHash("sha256").update(await readFile(file)).digest("hex"); } catch { return undefined; } };
+/** A workspace file as the fixer's container left it; undefined when it is no longer a regular file inside the workspace. */
+async function workspaceFile(workspace: string, file: string): Promise<Buffer | undefined> {
+  const directory = path.dirname(path.join(workspace, file));
+  // The container could have replaced any directory on the way with a symlink to somewhere on the host.
+  if (await realpath(directory).catch(() => undefined) !== path.join(await realpath(workspace), path.dirname(file))) return undefined;
+  return readContainerFile(path.join(directory, path.basename(file)), MAX_FIXED_BYTES);
+}
+const digest = async (workspace: string, file: string) => { const content = await workspaceFile(workspace, file); return content && createHash("sha256").update(content).digest("hex"); };
 async function regularFile(file: string): Promise<boolean> { try { return (await lstat(file)).isFile(); } catch { return false; } }
 
 /** Files the candidate added or modified, as regular files; deletions and symlinks are never fixed. */
@@ -53,21 +60,21 @@ export async function applyFixers(input: { fixers: FixerSpec[]; worktree: string
     const fixes: FixResult[] = [];
     for (const fixer of input.fixers) {
       input.signal.throwIfAborted();
-      const before = await Promise.all(changed.map(file => digest(path.join(workspace, file))));
+      const before = await Promise.all(changed.map(file => digest(workspace, file)));
       let result: { exit: number | null; timedOut: boolean };
       try { result = await input.run(fixer, workspace, input.signal); }
       catch (error) { if (input.signal.aborted) throw error; return { fixes: [], cause: "fixer_failed" }; }
       if (result.timedOut) return { fixes: [], cause: "fixer_timeout" };
       if (result.exit === null) return { fixes: [], cause: "fixer_failed" };
-      const after = await Promise.all(changed.map(file => digest(path.join(workspace, file))));
+      const after = await Promise.all(changed.map(file => digest(workspace, file)));
       const touched = changed.filter((_, index) => after[index] !== undefined && after[index] !== before[index]);
       if (touched.length) fixes.push({ name: fixer.name, files: touched });
     }
     for (const file of new Set(fixes.flatMap(fix => fix.files))) {
-      const fixed = await readFile(path.join(workspace, file));
+      const fixed = await workspaceFile(workspace, file);
       const target = path.join(input.worktree, file);
       // Re-check: the worktree must still hold a regular file there, never a symlink planted meanwhile.
-      if (fixed.length > MAX_FIXED_BYTES || !await regularFile(target)) continue;
+      if (!fixed || !await regularFile(target)) continue;
       await writeFile(target, fixed);
     }
     return { fixes };

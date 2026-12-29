@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { CandidateStore,DockerVerifier,validateProfile,settleIsolation } from '../src/verification.js';
+import { CandidateStore,DockerVerifier,runDockerContainer,validateProfile,settleIsolation,type RunContainer } from '../src/verification.js';
 import { BudgetLedger } from '../src/budget-ledger.js';
 import { ControlStore } from '../src/ci-control.js';
 import type { GraderProcessFactory } from '../src/grader.js';
@@ -124,6 +124,38 @@ test('real Docker verifier does not believe a check that forges its record, and 
       const shared = await settleIsolation('per_mode',read) === 'per_mode';
       assert.deepEqual(await run(reaches),[`candidate:reaches=${shared ? 'passed' : 'failed'}:`],'checks share a container exactly where they cannot rewrite the runner or init');
     } finally { await verifier.stop(); }
+  } finally { await rm(root,{ recursive: true,force: true }); }
+});
+
+test('real Docker verifier gives the same results with one container per check, and the shared runner ends with the status of its mode', { skip: !process.env.PI_AGENT_VERIFICATION_TEST_IMAGE }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(),'docker-isolations-'));
+  const repo = path.join(root,'repo'); await mkdir(path.join(repo,'src'),{ recursive: true });
+  const git = (...args: string[]) => execFileSync('git',['-C',repo,...args]).toString().trim();
+  try {
+    git('init','-q'); await writeFile(path.join(repo,'src/value.txt'),'v');
+    git('add','.'); git('-c','user.name=Test','-c','user.email=t@example.com','commit','-qm','baseline'); const baseline = git('rev-parse','HEAD');
+    const check = (name: string,script: string) => ({ name,argv: ['python','-c',script],cwd: '.',timeoutMs: 30_000 });
+    const passes = check('passes','pass');
+    const loud = check('loud',"import sys\nsys.stdout.write('x' * 9 * 1024 * 1024)");
+    const fails = check('fails','import sys\nsys.exit(3)');
+    // Written over the check's own log in the shared container, and beside nothing in its own.
+    const pipes = check('pipes',"import os,sys\nif os.path.exists('/out/pipes.log'): os.unlink('/out/pipes.log')\nos.mkfifo('/out/pipes.log')\nsys.exit(3)");
+    const candidate = await new CandidateStore(path.join(root,'artifacts')).create(repo,baseline,'isolations');
+    const exits: Array<number | null> = [];
+    const runContainer: RunContainer = async run => { const result = await runDockerContainer(run); exits.push(result.exit); return result; };
+    const run = async (isolation: 'per_mode' | 'per_check',...checks: Array<ReturnType<typeof check>>) => {
+      exits.length = 0;
+      const verifier = new DockerVerifier(validateProfile({ id: 'docker-isolations',repository: 'org/repo',image: process.env.PI_AGENT_VERIFICATION_TEST_IMAGE,rubric: ['correct'],allowedPaths: ['src/'],isolation,checks }),{ runContainer });
+      try { return (await verifier.verify(candidate,new AbortController().signal,['candidate'])).checks.map(item => `${item.name}=${item.status}:${item.exit_code}`); }
+      finally { await verifier.stop(); }
+    };
+    const results = ['candidate:passes=passed:0','candidate:loud=passed:0','candidate:fails=failed:3','candidate:pipes=failed:3'];
+    assert.deepEqual(await run('per_check',passes,loud,fails,pipes),results);
+    assert.deepEqual(exits,[0,0,3,3],'a container of one check ends with its status');
+    assert.deepEqual(await run('per_mode',passes,loud,fails,pipes),results);
+    assert.deepEqual(exits,[10],'some check did not pass');
+    assert.deepEqual(await run('per_mode',passes,loud),results.slice(0,2));
+    assert.deepEqual(exits,[0],'every check passed');
   } finally { await rm(root,{ recursive: true,force: true }); }
 });
 

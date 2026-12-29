@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -84,6 +84,37 @@ test("a changed symlink is never followed or rewritten", async () => {
   const outcome = await applyFixers({ fixers: [fixer], worktree: repo, baseline, scratch, run: formatAll, signal });
   assert.deepEqual(outcome.fixes, [{ name: "black", files: ["src/a.py"] }]);
   assert.equal(readFileSync(outside, "utf8"), "secret=1\n");
+});
+
+test("nothing outside the workspace is read back, however the fixer's container left it", async () => {
+  // A fixer that loads the candidate's own configuration runs the candidate's code in the workspace.
+  for (const plant of [
+    (workspace: string, outside: string) => { rmSync(path.join(workspace, "src", "a.py")); symlinkSync(path.join(outside, "a.py"), path.join(workspace, "src", "a.py")); },
+    (workspace: string, outside: string) => { rmSync(path.join(workspace, "src"), { recursive: true }); symlinkSync(outside, path.join(workspace, "src")); },
+  ]) {
+    const { root, repo, baseline, scratch } = fixture();
+    const outside = path.join(root, "outside"); mkdirSync(outside); writeFileSync(path.join(outside, "a.py"), "SECRET = 1\n");
+    const outcome = await applyFixers({ fixers: [fixer], worktree: repo, baseline, scratch, signal, run: async (_fixer, workspace) => { plant(workspace, outside); return { exit: 0, timedOut: false }; } });
+    assert.deepEqual(outcome, { fixes: [] });
+    assert.equal(readFileSync(path.join(repo, "src", "a.py"), "utf8"), "x=1\nz=3\n");
+  }
+});
+
+test("a named pipe a fixer leaves in place of a file is not waited for", async () => {
+  const { repo, baseline, scratch } = fixture();
+  let pipe = ""; let waiting: NodeJS.Timeout | undefined;
+  const stuck = new Promise<string>(resolve => { waiting = setTimeout(resolve, 3000, "still waiting"); });
+  try {
+    const outcome = await Promise.race([stuck, applyFixers({ fixers: [fixer], worktree: repo, baseline, scratch, signal, run: async (_fixer, workspace) => {
+      pipe = path.join(workspace, "src", "a.py"); rmSync(pipe); execFileSync("mkfifo", [pipe]);
+      return { exit: 0, timedOut: false };
+    } })]);
+    assert.deepEqual(outcome, { fixes: [] });
+  } finally {
+    clearTimeout(waiting);
+    // Opening the other end lets a reader that did wait go on, so a failure here does not hang the suite.
+    if (existsSync(pipe)) { closeSync(openSync(pipe, constants.O_RDWR | constants.O_NONBLOCK)); rmSync(pipe); }
+  }
 });
 
 test("the Docker runner mounts only the scratch workspace, with no network", async () => {

@@ -166,7 +166,9 @@ export async function startServices(seq: number): Promise<Record<string, string>
 /** Runs one check in its own process group with a hard timeout; output goes only to its capped log. */
 export function execute(check: RunnerCheck, options: { cwd: string; env: Record<string, string>; logPath: string; timeoutMs: number; maxLogBytes: number }): Promise<ExecuteResult> {
   return new Promise(resolve => {
-    const log = createWriteStream(options.logPath, { mode: 0o600 });
+    // An earlier check could have put a named pipe there, which would hold the runner, or a symlink.
+    rmSync(options.logPath, { recursive: true, force: true });
+    const log = createWriteStream(options.logPath, { mode: 0o600, flags: "wx" });
     let bytes = 0; let logTruncated = false; let timedOut = false; let settled = false;
     const write = (chunk: Buffer) => {
       if (logTruncated) return;

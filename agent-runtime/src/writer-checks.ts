@@ -1,14 +1,17 @@
 import { ScopeViolationError } from "./candidate-scope.js";
 import { formatCheckFeedback } from "./check-report.js";
 import type { Candidate, CheckStatus, VerificationResult } from "./quality-gate.js";
-import type { VerificationCheckSpec, VerificationProfile } from "./verification.js";
+import { CHECK_SETUP_MS, type VerificationCheckSpec, type VerificationProfile } from "./verification.js";
 
 export const MAX_WRITER_CHECKS_BYTES = 16 * 1024;
-const CHECK_OVERHEAD_MS = 15_000;
 const MODE_OVERHEAD_MS = 30_000;
 const GRADER_RESERVE_MS = 150_000;
 /** A call whose checks do not fit beyond the reserve still runs, clamped, if at least this much is left. */
 export const MIN_CHECKS_WINDOW_MS = 60_000;
+/** Time the writer needs to start; the default reserve leaves a window of MIN_CHECKS_WINDOW_MS after it. */
+const WRITER_START_MS = 30_000;
+/** The least a profile may keep back, and so the least the default does. */
+const MIN_RESERVE_MS = 60_000;
 
 export interface WriterChecksRequest { run_id: string; worktree: string; baseline: string; checks?: string[]; signal: AbortSignal; deadlineMs?: number }
 /** What the writer's run_checks tool receives. Never contains host paths; at most 16 KiB as JSON. */
@@ -49,7 +52,7 @@ function bounded(response: WriterChecksResponse): WriterChecksResponse {
 export class WriterChecks {
   private readonly active = new Map<string, { controller: AbortController; verifier: Verifier }>();
   constructor(private readonly options: {
-    profile: Pick<VerificationProfile, "checks" | "writerChecks" | "isolation">;
+    profile: Pick<VerificationProfile, "checks" | "writerChecks" | "isolation" | "activeTimeoutMs">;
     /** A candidate-only snapshot; throws ScopeViolationError for files outside the allowed paths. */
     snapshot(request: WriterChecksRequest): Promise<Candidate>;
     verifier(): Verifier;
@@ -59,11 +62,17 @@ export class WriterChecks {
   get defaultChecks(): string[] { return this.options.profile.writerChecks?.defaultChecks ?? this.checkNames; }
   /** Worst case for one candidate-mode run of these checks; per-check set-up only when each check has its own container. */
   estimateMs(names: string[]): number {
-    const perCheck = this.options.profile.isolation === "per_check" ? CHECK_OVERHEAD_MS : 0;
+    const perCheck = this.options.profile.isolation === "per_check" ? CHECK_SETUP_MS : 0;
     return this.options.profile.checks.filter(check => names.includes(check.name)).reduce((total, check) => total + check.timeoutMs + perCheck, MODE_OVERHEAD_MS);
   }
-  /** Kept back for the final verification (all checks; modes run in parallel) and the grader, unless the profile sets it. */
-  get reserveMs(): number { return this.options.profile.writerChecks?.reserveMs ?? this.estimateMs(this.checkNames) + GRADER_RESERVE_MS; }
+  /**
+   * Kept back for the final verification (all checks; modes run in parallel) and the grader, unless the profile sets it.
+   * Never so much that a run could not use run_checks even at its start: that worst case has every check time out.
+   */
+  get reserveMs(): number {
+    const { writerChecks, activeTimeoutMs } = this.options.profile;
+    return writerChecks?.reserveMs ?? Math.max(MIN_RESERVE_MS, Math.min(this.estimateMs(this.checkNames) + GRADER_RESERVE_MS, activeTimeoutMs - WRITER_START_MS - MIN_CHECKS_WINDOW_MS));
+  }
 
   async run(request: WriterChecksRequest): Promise<WriterChecksResponse> {
     const names = [...new Set(request.checks?.length ? request.checks : this.defaultChecks)];

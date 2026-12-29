@@ -102,6 +102,13 @@ test("the example profile leaves run_checks a usable window once the writer has 
   assert.ok(remaining - service.reserveMs >= MIN_CHECKS_WINDOW_MS, `reserve ${service.reserveMs} ms leaves no room in ${remaining} ms`);
 });
 
+test("the example profile leaves run_checks that window also where every check gets its own container", () => {
+  // What the runtime makes of the profile on a Docker host whose kernel does not separate one user's processes.
+  const example = { ...validateProfile(JSON.parse(readFileSync(fileURLToPath(new URL("../../../config/verification/slack-router.example.json", import.meta.url)), "utf8"))), isolation: "per_check" as const };
+  const service = new WriterChecks({ profile: example, snapshot: async () => { throw new Error("unused"); }, verifier: () => { throw new Error("unused"); } });
+  assert.ok(example.activeTimeoutMs - 30_000 - service.reserveMs >= MIN_CHECKS_WINDOW_MS, `reserve ${service.reserveMs} ms of ${example.activeTimeoutMs} ms`);
+});
+
 test("per-check overhead is counted only when every check gets its own container", () => {
   const unused = { snapshot: async () => { throw new Error("unused"); }, verifier: () => { throw new Error("unused"); } };
   const perCheck = new WriterChecks({ profile: validateProfile({ ...base, checks }), ...unused });

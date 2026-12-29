@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, symlinkSync } from "node:fs";
 import { mkdtemp, mkdir, open, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { constants, tmpdir } from "node:os";
@@ -150,6 +151,25 @@ test("per_mode: forged, duplicated or missing records make the mode unknown", as
   assert.equal(stopped.status, "unknown");
 });
 
+test("execute writes its log over whatever an earlier check left at that path", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "runner-log-"));
+  try {
+    const elsewhere = path.join(dir, "elsewhere"); await writeFile(elsewhere, "untouched");
+    // Opening a pipe for writing waits for a reader, and a symlink would send the log somewhere else.
+    for (const [name, plant] of [["pipe", (file: string) => { execFileSync("mkfifo", [file]); }], ["link", (file: string) => { symlinkSync(elsewhere, file); }], ["dir", (file: string) => { mkdirSync(file); }]] as const) {
+      const logPath = path.join(dir, `${name}.log`); plant(logPath);
+      let waiting: NodeJS.Timeout | undefined;
+      const stuck = new Promise<string>(resolve => { waiting = setTimeout(resolve, 3000, "still waiting"); });
+      const result = await Promise.race([stuck, execute({ name, file: name, argv: ["sh", "-c", "echo done"], cwd: ".", timeoutMs: 2000 }, { cwd: dir, env: { PATH: process.env.PATH ?? "" }, logPath, timeoutMs: 2000, maxLogBytes: 1000 })]).finally(() => clearTimeout(waiting));
+      if (result === "still waiting") closeSync(openSync(logPath, fsConstants.O_RDWR | fsConstants.O_NONBLOCK));
+      assert.deepEqual(result, { exit: 0, timedOut: false, logTruncated: false }, name);
+      assert.ok(lstatSync(logPath).isFile());
+      assert.equal(await readFile(logPath, "utf8"), "done\n");
+    }
+    assert.equal(await readFile(elsewhere, "utf8"), "untouched");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("runModeChecks gives no result, and stops, when a check's processes cannot be cleared", async () => {
   const { deps, calls } = fakeDeps([0, 0]);
   const records = await runModeChecks(spec, { ...deps, reap: async () => { throw new Error("still alive"); } });
@@ -282,7 +302,7 @@ case "$1" in
 esac
 `, { mode: 0o755 });
     process.env.PATH = `${dir}${path.delimiter}${previous}`;
-    const result = await runDockerContainer({ name: "pi-verify-frozen", args: ["run"], timeoutMs: 500, signal: new AbortController().signal });
+    const result = await runDockerContainer({ name: "pi-verify-frozen", args: ["run"], timeoutMs: 1500, signal: new AbortController().signal });
     assert.deepEqual({ ...result, output: "" }, { output: "", stdout: "record\n", exit: null, timedOut: true });
     assert.equal(await readFile(path.join(dir, "log"), "utf8"), "run\nkill pi-verify-frozen\n");
   } finally { process.env.PATH = previous; await rm(dir, { recursive: true, force: true }); }
